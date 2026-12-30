@@ -1,13 +1,13 @@
 {
   "filename": "MyAIAgent-Windows-Source.zip",
-  "zipBytes": 538972,
+  "zipBytes": 542880,
   "fileCount": 15,
   "verified": true,
-  "builtAt": "2026-12-30T05:52:19.823Z",
+  "builtAt": "2026-12-30T06:15:29.915Z",
   "files": [
     {
       "name": "desktop_app.py",
-      "bytes": 124552,
+      "bytes": 131349,
       "required": true
     },
     {
@@ -27,7 +27,7 @@
     },
     {
       "name": "actions.py",
-      "bytes": 28814,
+      "bytes": 36280,
       "required": true
     },
     {
@@ -47,7 +47,7 @@
     },
     {
       "name": "config.example.json",
-      "bytes": 1179,
+      "bytes": 1319,
       "required": true
     },
     {
@@ -77,7 +77,7 @@
     },
     {
       "name": "test_companion.py",
-      "bytes": 31527,
+      "bytes": 32646,
       "required": false
     }
   ]

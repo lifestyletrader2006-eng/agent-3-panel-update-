@@ -729,3 +729,144 @@ def draw_custom_plan_in_paint(
     if not ok:
         return False, err
     return _execute_strokes_in_paint(strokes, title or "Custom Drawing", stop_event, on_progress)
+
+
+_HINGLISH_HINT_RE = re.compile(
+    r"\b(kya|hai|hain|hoon|hu|mera|meri|mere|tum|aap|kaise|kaisi|kaho|batao|bataiye|"
+    r"samjhao|samjho|karo|karna|karenge|karungi|kholo|khol|banao|bana|dekho|sun|suno|"
+    r"ruko|chup|band|shuru|nahi|nahin|haan|hanji|achha|accha|theek|thik|bohot|bahut|"
+    r"thoda|abhi|baad|kyun|kyunki|lekin|aur|mein|me|se|ko|ka|ki|ke|pe|par|bhai|dost|"
+    r"yaar|madad|kaam|naam|samay|waqt|ghar|ped|phool|tara|gola|gaadi|chutkula|mazak|"
+    r"sote|gaana|hansi)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_spoken_language(text: str) -> dict:
+    """Detect spoken language across Hindi (Devanagari), Gujarati, Hinglish, and English."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return {"code": "en", "bcp47": "en-IN", "tts_lang": "en", "label": "English"}
+    if re.search(r"[\u0A80-\u0AFF]", cleaned):
+        return {"code": "gu", "bcp47": "gu-IN", "tts_lang": "gu", "label": "Gujarati"}
+    if re.search(r"[\u0900-\u097F]", cleaned):
+        return {"code": "hi", "bcp47": "hi-IN", "tts_lang": "hi", "label": "Hindi"}
+    words = [w for w in cleaned.lower().split() if w]
+    hits = 0
+    for w in words:
+        bare = re.sub(r"[^a-z]", "", w)
+        if bare and _HINGLISH_HINT_RE.match(bare):
+            hits += 1
+    if hits >= 2 or (len(words) <= 4 and hits >= 1):
+        return {"code": "hinglish", "bcp47": "hi-IN", "tts_lang": "hi", "label": "Hinglish"}
+    return {"code": "en", "bcp47": "en-IN", "tts_lang": "en", "label": "English"}
+
+
+def match_offline_voice_command(text: str) -> Optional[dict]:
+    """Deterministic zero-AI predefined voice commands that work offline.
+
+    Honestly scoped to basic local commands — never pretends unlimited offline AI chat.
+    """
+    from datetime import datetime as _dt
+
+    cleaned = (text or "").strip()
+    if not cleaned or len(cleaned) > 90:
+        return None
+    low = re.sub(
+        r"^(?:hey|hi|hello|हे)\s+(?:zeva|zeba|jeva|zeeva|ज़ेवा|जेवा)[,:\s-]*",
+        "",
+        cleaned.lower(),
+        flags=re.IGNORECASE,
+    ).strip()
+    lang = detect_spoken_language(cleaned)
+    code = lang["code"]
+
+    if re.match(
+        r"^(stop|stop speaking|ruko|ruk jao|chup|chup ho jao|quiet|bas|band karo|रुको|चुप हो जाओ|चुप|बंद करो)[.!?]?$",
+        low,
+    ):
+        reply = "ठीक है, मैं रुक गई।" if code == "hi" else ("Theek hai, main ruk gayi." if code == "hinglish" else "Okay, stopped.")
+        return {"action": "stop_speaking", "reply": reply, "lang": lang}
+
+    if re.match(r"^(pause|wait|hold on|ek second|रुको एक सेकंड|ठहरो)[.!?]?$", low):
+        reply = (
+            "ठीक है, मैंने पॉज़ कर दिया है।"
+            if code == "hi"
+            else ("Theek hai, pause kar diya hai." if code == "hinglish" else "Paused. Say resume when ready.")
+        )
+        return {"action": "pause", "reply": reply, "lang": lang}
+
+    if re.match(r"^(resume|continue|start again|wapas shuru|phir se shuru|फिर से शुरू|जारी रखो)[.!?]?$", low):
+        reply = (
+            "जी, मैं फिर से सुन रही हूँ।"
+            if code == "hi"
+            else ("Haanji, main phir se sun rahi hoon." if code == "hinglish" else "I am listening again.")
+        )
+        return {"action": "resume", "reply": reply, "lang": lang}
+
+    if re.match(r"^(sleep|so jao|go to sleep|sleep mode|सो जाओ)[.!?]?$", low):
+        reply = (
+            "ठीक है, आराम कर रही हूँ। बुलाने के लिए 'Hey ZEVA' कहिए।"
+            if code == "hi"
+            else (
+                "Theek hai, so rahi hoon. Bulane ke liye 'Hey ZEVA' boliye."
+                if code == "hinglish"
+                else "Going to sleep. Say 'Hey ZEVA' to wake me."
+            )
+        )
+        return {"action": "sleep", "reply": reply, "lang": lang}
+
+    if re.match(r"^(wake up|uth jao|jaago|उठ जाओ|जागो)[.!?]?$", low):
+        reply = (
+            "मैं जाग गई हूँ! बोलिए क्या मदद करूँ?"
+            if code == "hi"
+            else ("Main jaag gayi hoon! Bolo kya help karoon?" if code == "hinglish" else "I am awake and listening!")
+        )
+        return {"action": "wake", "reply": reply, "lang": lang}
+
+    if re.search(
+        r"\b(what(?:'s| is)? the time|current time|time kya hai|kitne baje|samay kya)\b|समय क्या|कितने बजे|टाइम क्या",
+        low,
+    ):
+        now_s = _dt.now().strftime("%I:%M %p")
+        reply = f"अभी समय है {now_s}।" if code == "hi" else (f"Abhi time {now_s} hua hai." if code == "hinglish" else f"It is currently {now_s}.")
+        return {"action": "time", "reply": reply, "lang": lang}
+
+    if re.search(
+        r"\b(what(?:'s| is)? (?:the )?date|today(?:'?s)? date|aaj ki date|aaj kaun sa din|tareekh)\b|आज की तारीख|आज क्या तारीख",
+        low,
+    ):
+        now_d = _dt.now().strftime("%A, %d %B %Y")
+        reply = f"आज {now_d} है।" if code == "hi" else (f"Aaj {now_d} hai." if code == "hinglish" else f"Today is {now_d}.")
+        return {"action": "date", "reply": reply, "lang": lang}
+
+    if re.match(r"^(who are you|what is your name|tum kaun ho|aap kaun ho|तुम कौन हो|आपका नाम क्या है)[.!?]?$", low):
+        reply = (
+            "मैं ज़ेवा हूँ, DM की पर्सनल AI असिस्टेंट!"
+            if code == "hi"
+            else ("Main ZEVA hoon, DM ki personal AI assistant!" if code == "hinglish" else "I'm ZEVA, DM's personal AI assistant!")
+        )
+        return {"action": "identity", "reply": reply, "lang": lang}
+
+    if re.match(r"^(offline help|what can you do offline|offline commands|help|मदद|ऑफलाइन कमांड)[.!?]?$", low):
+        reply = (
+            "ऑफलाइन मोड में केवल बेसिक कमांड काम करते हैं: समय, तारीख, रुको, पॉज़, सो जाओ, और उठ जाओ। बड़े सवालों के लिए इंटरनेट ज़रूरी है।"
+            if code == "hi"
+            else (
+                "Offline mode mein sirf basic commands chalti hain: time, date, stop, pause, sleep, aur wake. Smart chat ke liye internet chahiye."
+                if code == "hinglish"
+                else "Offline mode supports only basic local commands: time, date, stop, pause, sleep, and wake. Full AI chat requires internet."
+            )
+        )
+        return {"action": "offline_help", "reply": reply, "lang": lang}
+
+    if re.match(r"^(hi|hello|hey|namaste|namaskar|good morning|good afternoon|good evening|नमस्ते|हाय|हैलो)[.!?]?$", low):
+        reply = (
+            "नमस्ते! मैं ज़ेवा हूँ। बताइए, आज क्या बात करें?"
+            if code == "hi"
+            else ("Hey! Main ZEVA hoon. Bolo aaj kya help karoon?" if code == "hinglish" else "Hello! I am ZEVA. What would you like to talk about?")
+        )
+        return {"action": "greeting", "reply": reply, "lang": lang}
+
+    return None
+

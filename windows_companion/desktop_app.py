@@ -32,7 +32,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import customtkinter as ctk
@@ -41,11 +41,13 @@ from actions import (
     ALLOWED_APPS,
     ALLOWED_SHAPES,
     capture_screen_base64,
+    detect_spoken_language,
     draw_custom_plan_in_paint,
     draw_in_paint,
     find_document_editor,
     get_active_window_title,
     get_drawing_strokes,
+    match_offline_voice_command,
     open_allowed_app,
     open_downloads_video,
     open_google_search,
@@ -1717,6 +1719,7 @@ class MyAIAgentDesktopApp(ctk.CTk):
         self.history = TaskHistoryStore(DB_PATH)
         self.stop_event = threading.Event()
         self.listening = False
+        self.conversation_active = False
         self.paused = False
         self.muted = False
         self.agent_state = "idle"
@@ -1847,23 +1850,36 @@ class MyAIAgentDesktopApp(ctk.CTk):
 
         self.mic_btn = ctk.CTkButton(
             controls_row,
-            text="Listen (Hindi / English)",
-            height=48,
-            width=220,
-            corner_radius=24,
+            text="Listen",
+            height=46,
+            width=120,
+            corner_radius=23,
             fg_color=ELECTRIC_BLUE,
             hover_color=ELECTRIC_BLUE_HOVER,
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=ctk.CTkFont(size=13, weight="bold"),
             command=self.toggle_listening,
         )
         self.mic_btn.pack(side="left", padx=4)
 
+        self.conv_btn = ctk.CTkButton(
+            controls_row,
+            text="Start Conversation",
+            height=46,
+            width=164,
+            corner_radius=23,
+            fg_color="#0891B2",
+            hover_color="#06B6D4",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self.toggle_conversation,
+        )
+        self.conv_btn.pack(side="left", padx=4)
+
         self.pause_btn = ctk.CTkButton(
             controls_row,
             text="Pause",
-            height=48,
-            width=90,
-            corner_radius=24,
+            height=46,
+            width=82,
+            corner_radius=23,
             fg_color=BG_CARD,
             hover_color="#1A2D54",
             border_color=BORDER_SUBTLE,
@@ -2473,6 +2489,50 @@ class MyAIAgentDesktopApp(ctk.CTk):
             self.pause_btn.configure(text="Pause", fg_color=BG_CARD)
             self.log_status("Ready")
 
+    def _ensure_mic_permission(self) -> bool:
+        """Explicitly ask user permission before accessing the computer microphone."""
+        if bool(self.config.get("mic_permission_granted", False)):
+            return True
+        allowed = messagebox.askyesno(
+            "Microphone Permission — ZEVA",
+            "ZEVA wants to access your computer microphone for live voice conversation "
+            "(Hindi, Hinglish, English, and Gujarati).\n\n"
+            "The microphone only listens while you tap Listen or Start Conversation.\n\n"
+            "Allow microphone access?",
+        )
+        if allowed:
+            self.config["mic_permission_granted"] = True
+            save_config(self.config)
+            return True
+        self._set_response(
+            "Microphone permission denied. You can still type commands in the box below."
+        )
+        self.log_status("Mic permission denied")
+        return False
+
+    def toggle_conversation(self) -> None:
+        if self.conversation_active:
+            self.stop_conversation()
+        else:
+            self.start_conversation()
+
+    def start_conversation(self) -> None:
+        if not self._ensure_mic_permission():
+            return
+        self.conversation_active = True
+        self.config["continuous_voice"] = True
+        save_config(self.config)
+        self.conv_btn.configure(text="Stop Conversation", fg_color=DANGER_RED, hover_color=DANGER_RED_HOVER)
+        self.start_listening()
+
+    def stop_conversation(self) -> None:
+        self.conversation_active = False
+        self.config["continuous_voice"] = False
+        save_config(self.config)
+        self._cancel_speech()
+        self.conv_btn.configure(text="Start Conversation", fg_color="#0891B2", hover_color="#06B6D4")
+        self.stop_listening()
+
     def toggle_listening(self) -> None:
         if self.listening:
             self.stop_listening()
@@ -2480,11 +2540,15 @@ class MyAIAgentDesktopApp(ctk.CTk):
             self.start_listening()
 
     def start_listening(self) -> None:
+        if not self._ensure_mic_permission():
+            return
+        # Interrupt any ongoing speech immediately so user can speak over ZEVA
+        self._cancel_speech()
         self.stop_event.clear()
         self.paused = False
         self.listening = True
         self.agent_state = "listening"
-        self.mic_btn.configure(text="Stop Listening", fg_color=WARN_AMBER, hover_color="#B45309")
+        self.mic_btn.configure(text="Stop Mic", fg_color=WARN_AMBER, hover_color="#B45309")
         self.log_status("Listening...")
         threading.Thread(target=self._listen_once_worker, daemon=True).start()
 
@@ -2493,7 +2557,7 @@ class MyAIAgentDesktopApp(ctk.CTk):
         if self.agent_state == "listening":
             self.agent_state = "idle"
         self.mic_btn.configure(
-            text="Listen (Hindi / English)",
+            text="Listen",
             fg_color=ELECTRIC_BLUE,
             hover_color=ELECTRIC_BLUE_HOVER,
         )
@@ -2503,7 +2567,9 @@ class MyAIAgentDesktopApp(ctk.CTk):
         try:
             import speech_recognition as sr  # type: ignore
         except ImportError:
-            self._set_response("SpeechRecognition is not installed. Run start.bat.")
+            self._set_response("SpeechRecognition is not installed. Run start.bat or type below.")
+            self.conversation_active = False
+            self._post_ui(lambda: self.conv_btn.configure(text="Start Conversation", fg_color="#0891B2"))
             self._post_ui(self.stop_listening)
             return
 
@@ -2532,17 +2598,46 @@ class MyAIAgentDesktopApp(ctk.CTk):
             self.last_voice_metrics["stt_ms"] = stt_ms
             self.last_voice_metrics["capture_plus_stt_ms"] = int((time.monotonic() - t_start) * 1000)
             write_zeva_log(f"Voice STT completed in {stt_ms} ms")
-            self._post_ui(lambda: self.recognized_lbl.configure(text=f"Heard: {text}"))
+            detected = detect_spoken_language(text)
+            self._post_ui(
+                lambda: self.recognized_lbl.configure(
+                    text=f"Heard ({detected['label']}): {text}"
+                )
+            )
             self._post_ui(self.stop_listening)
-            self._run_command_async(text, "Voice")
+            self._process_command(text, "Voice")
+            # Continuous two-way voice loop: wait for speech to finish, then re-listen cleanly
+            if self.conversation_active and not self.stop_event.is_set() and not self.paused:
+                time.sleep(0.15)
+                waited = 0.0
+                while (
+                    self.agent_state == "speaking"
+                    and self.conversation_active
+                    and not self.stop_event.is_set()
+                    and not self.paused
+                    and waited < 45.0
+                ):
+                    time.sleep(0.12)
+                    waited += 0.12
+                time.sleep(0.25)
+                if self.conversation_active and not self.stop_event.is_set() and not self.paused:
+                    self._post_ui(self.start_listening)
         except sr.WaitTimeoutError:
-            self._set_response("No speech detected. Click Listen and try again.")
-            self._post_ui(self.stop_listening)
+            if self.conversation_active and not self.stop_event.is_set() and not self.paused:
+                self._post_ui(self.start_listening)
+            else:
+                self._set_response("No speech detected. Click Listen and try again.")
+                self._post_ui(self.stop_listening)
         except sr.UnknownValueError:
-            self._set_response("Could not understand clearly. Please try again.")
-            self._post_ui(self.stop_listening)
+            if self.conversation_active and not self.stop_event.is_set() and not self.paused:
+                self._post_ui(self.start_listening)
+            else:
+                self._set_response("Could not understand clearly. Please try again.")
+                self._post_ui(self.stop_listening)
         except Exception as exc:
             self._set_response(f"Microphone error: {redact_secrets(str(exc))}")
+            self.conversation_active = False
+            self._post_ui(lambda: self.conv_btn.configure(text="Start Conversation", fg_color="#0891B2"))
             self._post_ui(self.stop_listening)
 
     def submit_text_command(self) -> None:
@@ -2598,6 +2693,61 @@ class MyAIAgentDesktopApp(ctk.CTk):
             self.trigger_robot_activity("wake_up")
             if self.paused:
                 self._post_ui(self.toggle_pause)
+            return
+
+        # Deterministic offline predefined voice commands (works without internet/AI model)
+        offline_cmd = match_offline_voice_command(user_text)
+        if offline_cmd and offline_cmd["action"] in (
+            "stop_speaking",
+            "pause",
+            "resume",
+            "sleep",
+            "wake",
+            "time",
+            "date",
+            "identity",
+            "offline_help",
+            "greeting",
+        ):
+            act_name = offline_cmd["action"]
+            reply = str(offline_cmd["reply"])
+            if act_name == "stop_speaking":
+                self._cancel_speech()
+                self.conversation_active = False
+                self._post_ui(
+                    lambda: self.conv_btn.configure(text="Start Conversation", fg_color="#0891B2")
+                )
+                self._set_response(reply)
+                return
+            if act_name == "pause":
+                if not self.paused:
+                    self._post_ui(self.toggle_pause)
+                self._set_response(reply)
+                return
+            if act_name == "resume":
+                if self.paused:
+                    self._post_ui(self.toggle_pause)
+                self._set_response(reply)
+                if self.config.get("speak_responses", True):
+                    self._speak_hindi(reply)
+                return
+            if act_name == "sleep":
+                self.zeva_sleeping = True
+                self.agent_state = "idle"
+                self._set_response(reply)
+                return
+            if act_name == "wake":
+                self.zeva_sleeping = False
+                self.trigger_robot_activity("wake_up")
+                self._set_response(reply)
+                if self.config.get("speak_responses", True):
+                    self._speak_hindi(reply)
+                return
+            self.chat_history.append(("user", user_text))
+            self.chat_history.append(("assistant", reply))
+            self._set_response(reply)
+            if self.config.get("speak_responses", True):
+                self._speak_hindi(reply)
             return
 
         # Instant living robot activity commands (dance, spin, wave, funny face, celebrate...)
@@ -2779,7 +2929,10 @@ class MyAIAgentDesktopApp(ctk.CTk):
             my_gen = self._speech_gen
         self.agent_state = "speaking"
         self.log_status("Speaking...")
-        tts_lang = "gu" if str(self.config.get("language", "hi-IN")) == "gu-IN" else "hi"
+        detected = detect_spoken_language(text)
+        tts_lang = str(detected.get("tts_lang") or "hi")
+        speech_rate = max(0.75, min(1.35, float(self.config.get("speech_rate", 1.0))))
+        speech_volume = max(0.0, min(1.0, float(self.config.get("speech_volume", 0.9))))
         t_tts_start = time.monotonic()
 
         def is_stale() -> bool:
@@ -2800,12 +2953,13 @@ class MyAIAgentDesktopApp(ctk.CTk):
                     with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp:
                         tmp_path = tmp.name
                     try:
-                        gTTS(text=text, lang=tts_lang).save(tmp_path)
+                        gTTS(text=text, lang=tts_lang, slow=(speech_rate < 0.85)).save(tmp_path)
                         if is_stale():
                             return
                         if not self._mixer_ready or not pygame.mixer.get_init():
                             pygame.mixer.init()
                             self._mixer_ready = True
+                        pygame.mixer.music.set_volume(speech_volume)
                         pygame.mixer.music.load(tmp_path)
                         pygame.mixer.music.play()
                         first_audio_ms = int((time.monotonic() - t_tts_start) * 1000)
@@ -2834,6 +2988,8 @@ class MyAIAgentDesktopApp(ctk.CTk):
                     import pyttsx3  # type: ignore
 
                     engine = pyttsx3.init()
+                    engine.setProperty("rate", int(175 * speech_rate))
+                    engine.setProperty("volume", speech_volume)
                     for voice in engine.getProperty("voices"):
                         if "hindi" in voice.name.lower() or "hi" in str(voice.id).lower():
                             engine.setProperty("voice", voice.id)
@@ -2853,15 +3009,21 @@ class MyAIAgentDesktopApp(ctk.CTk):
         self.stop_event.set()
         self.computer_use.control.emergency_stop()
         self.listening = False
+        self.conversation_active = False
         self.paused = False
         self.agent_state = "stopped"
         self._cancel_speech()
         self._post_ui(
             lambda: [
                 self.mic_btn.configure(
-                    text="Listen (Hindi / English)",
+                    text="Listen",
                     fg_color=ELECTRIC_BLUE,
                     hover_color=ELECTRIC_BLUE_HOVER,
+                ),
+                self.conv_btn.configure(
+                    text="Start Conversation",
+                    fg_color="#0891B2",
+                    hover_color="#06B6D4",
                 ),
                 self.pause_btn.configure(text="Pause", fg_color=BG_CARD),
             ]

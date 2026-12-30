@@ -290,6 +290,22 @@ class TestCompanionBridgeServer(unittest.TestCase):
         avg_wake_ms = ((time.perf_counter() - t1) / 200.0) * 1000.0
         self.assertLess(avg_wake_ms, 2.0, f"wake matcher too slow: {avg_wake_ms:.3f}ms")
 
+    def test_voice_language_detection_and_offline_commands(self) -> None:
+        cfg = json.loads((HERE / "config.example.json").read_text(encoding="utf-8"))
+        self.assertFalse(cfg.get("mic_permission_granted", True))
+        self.assertIn("speech_rate", cfg)
+        self.assertIn("speech_volume", cfg)
+
+        self.assertEqual(actions.detect_spoken_language("नमस्ते ज़ेवा")["code"], "hi")
+        self.assertEqual(actions.detect_spoken_language("નમસ્તે ઝેવા")["code"], "gu")
+        self.assertEqual(actions.detect_spoken_language("time kya hai abhi")["code"], "hinglish")
+        self.assertEqual(actions.detect_spoken_language("What time is it?")["code"], "en")
+
+        self.assertEqual(actions.match_offline_voice_command("ruko")["action"], "stop_speaking")
+        self.assertEqual(actions.match_offline_voice_command("what is the time")["action"], "time")
+        self.assertEqual(actions.match_offline_voice_command("offline help")["action"], "offline_help")
+        self.assertIsNone(actions.match_offline_voice_command("Explain neural networks in detail"))
+
 
 class _RecordingCanvas:
     """Minimal fake Tkinter Canvas that records every vector draw call."""

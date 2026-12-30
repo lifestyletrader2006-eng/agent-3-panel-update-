@@ -120,6 +120,8 @@ import {
   type ZevaConversation,
 } from '@/lib/zeva-conversations';
 import { useWakeWord } from '@/lib/use-wake-word';
+import { useZevaVoice } from '@/lib/use-zeva-voice';
+import ZevaVoiceBar from './ZevaVoiceBar';
 import { ZevaRobot } from './zeva/ZevaRobot';
 import { QUICK_ACTIVITY_BUTTONS, ZEVA_ACTIVITIES } from './zeva/ZevaActivityEngine';
 import { ZevaVoiceVisualizer } from './zeva/ZevaVoiceVisualizer';
@@ -1168,25 +1170,44 @@ export function AgentDashboard() {
 
   // Unified amplitude ref feeding both ZevaMouth & ZevaVoiceVisualizer
   const activeAudioLevelRef = useRef<number>(0);
+  const voiceEngineLevelsRef = useRef<{
+    active: boolean;
+    speaking: boolean;
+    inLevel: () => number;
+    outLevel: () => number;
+  }>({
+    active: false,
+    speaking: false,
+    inLevel: () => 0,
+    outLevel: () => 0,
+  });
   useEffect(() => {
     let raf = 0;
     const sync = () => {
+      const ve = voiceEngineLevelsRef.current;
       const liveLevel = live.state === 'speaking' ? live.outputLevelRef.current : live.audioLevelRef.current;
-      activeAudioLevelRef.current = previewingVoice ? ttsLevelRef.current : liveLevel;
+      const universalLevel = ve.speaking ? ve.outLevel() : ve.inLevel();
+      activeAudioLevelRef.current = previewingVoice
+        ? ttsLevelRef.current
+        : ve.speaking || (ve.active && !live.connected)
+        ? universalLevel
+        : liveLevel;
       raf = window.requestAnimationFrame(sync);
     };
     raf = window.requestAnimationFrame(sync);
     return () => window.cancelAnimationFrame(raf);
-  }, [live.audioLevelRef, live.outputLevelRef, live.state, previewingVoice]);
+  }, [live.audioLevelRef, live.connected, live.outputLevelRef, live.state, previewingVoice]);
 
   const submitCommand = useCallback(
     async (
       rawText: string,
       source: 'text' | 'quick',
-      attachedImage?: { base64: string; mimeType: string; preview: string }
-    ) => {
+      attachedImage?: { base64: string; mimeType: string; preview: string },
+      languageOverride?: string,
+      skipAutoSpeak = false
+    ): Promise<string | undefined> => {
       const text = rawText.trim();
-      if (!text && !attachedImage) return;
+      if (!text && !attachedImage) return undefined;
 
       const control = isControlPhrase(text);
       if (control === 'stop' || control === 'cancel') {
@@ -1354,7 +1375,7 @@ export function AgentDashboard() {
           signal: ctrl.signal,
           body: JSON.stringify({
             text,
-            language: config.language,
+            language: languageOverride || config.language,
             answerLength: config.answerLength,
             knowledgeContext,
             knowledgeTitles,
@@ -1403,7 +1424,7 @@ export function AgentDashboard() {
           setSearchNote(`Used Knowledge Library source(s): ${data.knowledge_used.join(', ')}`);
         }
 
-        if (config.autoSpeakHindi) {
+        if (config.autoSpeakHindi && !skipAutoSpeak) {
           void playVoicePreview(data.response_hi);
         }
 
@@ -1523,15 +1544,17 @@ export function AgentDashboard() {
                 ? 'Blocked by safety allowlist'
                 : knowledgeTitles.length > 0
                   ? `Answered with Knowledge Library (${knowledgeTitles.join(', ')})`
-                  : `Answered via Gemini (${zevaConfig.personalityMode})`,
+                  : `Answered via AI (${zevaConfig.personalityMode})`,
             sources: data.sources,
             latencyMs,
           });
         }
+        return data.response_hi;
       } catch (err) {
-        if ((err as Error)?.name === 'AbortError') return;
+        if ((err as Error)?.name === 'AbortError') return undefined;
         setErrorBanner(err instanceof Error ? err.message : 'Network error calling backend.');
         triggerTransientState('ERROR', 2600);
+        return undefined;
       } finally {
         setProcessingFallback(false);
       }
@@ -1603,10 +1626,73 @@ export function AgentDashboard() {
     },
   });
 
+  // Unified two-way real-time voice conversation engine (works with Groq, OpenRouter, Gemini & offline commands)
+  const voice = useZevaVoice({
+    initialSpeechRate: zevaConfig.speechRate,
+    initialSpeechVolume: zevaConfig.speechVolume,
+    onCommandSubmit: async (text, lang) => {
+      setIsSleeping(false);
+      setUserTranscript(text);
+      const reply = await submitCommand(text, 'text', undefined, lang.bcp47, true);
+      return reply || null;
+    },
+    onOfflineAction: (action, reply) => {
+      setAssistantTranscript(reply);
+      setStatusNotice(reply);
+      if (action === 'stop_speaking') {
+        stopPreviewAudio();
+        abortControllerRef.current?.abort();
+        triggerTransientState('WAITING', 1200);
+      } else if (action === 'sleep') {
+        stopPreviewAudio();
+        setIsSleeping(true);
+      } else if (action === 'wake') {
+        setIsSleeping(false);
+        triggerTransientState('WAKE_UP', 1500);
+      } else if (action === 'clear_chat') {
+        setUserTranscript('');
+        setAssistantTranscript('');
+        setLiveSources([]);
+        setSearchNote('');
+      }
+    },
+    onSpeechRateChange: (rate) => updateZevaConfig({ speechRate: rate }),
+    onSpeechVolumeChange: (volume) => updateZevaConfig({ speechVolume: volume }),
+    onExternalStopAudio: stopPreviewAudio,
+    onInterrupt: () => {
+      abortControllerRef.current?.abort();
+      live.interruptPlayback();
+      triggerTransientState('SURPRISED', 550);
+    },
+  });
+
+  useEffect(() => {
+    voiceEngineLevelsRef.current = {
+      active: voice.conversationActive || voice.isListening || voice.isSpeaking,
+      speaking: voice.isSpeaking,
+      inLevel: () => voice.audioLevelRef.current,
+      outLevel: () => voice.outputLevelRef.current,
+    };
+  }, [voice.audioLevelRef, voice.conversationActive, voice.isListening, voice.isSpeaking, voice.outputLevelRef]);
+
   const handleStartAgent = () => {
     setIsSleeping(false);
     setErrorBanner('');
     setQuotaWarning('');
+    setStatusNotice('Starting two-way voice conversation...');
+    setUserTranscript('');
+    setAssistantTranscript('');
+    setLiveSources([]);
+    setSearchNote('');
+    triggerTransientState('WAKE_UP', 1400);
+    void voice.startConversation();
+  };
+
+  const handleStartGeminiLive = () => {
+    setIsSleeping(false);
+    setErrorBanner('');
+    setQuotaWarning('');
+    voice.stopConversation();
     setStatusNotice('Starting persistent Gemini Live voice session...');
     setUserTranscript('');
     setAssistantTranscript('');
@@ -1619,6 +1705,7 @@ export function AgentDashboard() {
   const handleStopAgent = () => {
     stopPreviewAudio();
     wake.stopStandby();
+    voice.stopConversation();
     live.stopSession('offline');
     setStatusNotice('Voice session stopped.');
   };
@@ -1627,6 +1714,7 @@ export function AgentDashboard() {
     stopPreviewAudio();
     abortControllerRef.current?.abort();
     wake.stopStandby();
+    voice.stopConversation();
     live.stopSession('stopped');
     setPendingAction(null);
     setActiveTaskPlan((prev) => (prev ? cancelTaskPlan(prev, 'Emergency Stop activated.') : prev));
@@ -1903,13 +1991,30 @@ export function AgentDashboard() {
     Boolean(connection?.authenticated) ||
     (config.connectionMode === 'remote' && Boolean(config.selectedRemoteDeviceId));
 
-  const orbState = processingFallback ? 'thinking' : sendingToCompanion ? 'working' : live.state;
+  const orbState =
+    voice.voiceState === 'INTERRUPTED'
+      ? 'interrupted'
+      : voice.isSpeaking
+      ? 'speaking'
+      : voice.isThinking || processingFallback
+      ? 'thinking'
+      : sendingToCompanion
+      ? 'working'
+      : voice.isListening
+      ? 'listening'
+      : live.state;
 
   const zevaController = useZevaEmotionController({
     agentState: orbState,
-    voiceState: wake.voiceState,
+    voiceState: voice.isSpeaking
+      ? 'SPEAKING'
+      : voice.isThinking
+      ? 'PROCESSING'
+      : voice.isListening
+      ? 'LISTENING'
+      : wake.voiceState,
     isSleeping,
-    isSpeaking: previewingVoice || live.state === 'speaking',
+    isSpeaking: previewingVoice || live.state === 'speaking' || voice.isSpeaking,
     detectedEmotion,
     overrideState: null,
     transientState,
@@ -2320,7 +2425,13 @@ export function AgentDashboard() {
 
                     <ZevaVoiceVisualizer
                       levelRef={activeAudioLevelRef}
-                      active={live.state === 'listening' || live.state === 'speaking' || previewingVoice}
+                      active={
+                        live.state === 'listening' ||
+                        live.state === 'speaking' ||
+                        previewingVoice ||
+                        voice.isListening ||
+                        voice.isSpeaking
+                      }
                       color={ZEVA_SPEC.accentColorPresets[zevaConfig.accentColor].primary}
                       secondaryColor={ZEVA_SPEC.accentColorPresets[zevaConfig.accentColor].secondary}
                       reducedMotion={zevaConfig.reducedMotion}
@@ -2337,7 +2448,7 @@ export function AgentDashboard() {
                           handleStartAgent();
                         }}
                         className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
-                          botActive || live.connected
+                          botActive || live.connected || voice.conversationActive
                             ? 'bg-emerald-500 text-slate-950'
                             : 'bg-cyan-500 hover:bg-cyan-400 text-slate-950'
                         }`}
@@ -2371,6 +2482,53 @@ export function AgentDashboard() {
                       </button>
                     </div>
 
+                    {/* Unified Two-Way Real-Time Voice Conversation Controls */}
+                    <div className="w-full max-w-2xl mt-2 text-left">
+                      <ZevaVoiceBar
+                        compact
+                        conversationActive={voice.conversationActive}
+                        micPermission={voice.micPermission}
+                        online={voice.online}
+                        voiceState={voice.voiceState}
+                        liveTranscript={voice.liveTranscript}
+                        finalTranscript={voice.finalTranscript}
+                        detectedLang={voice.detectedLang}
+                        recLang={voice.recLang}
+                        isSpeaking={voice.isSpeaking}
+                        isListening={voice.isListening}
+                        isThinking={voice.isThinking}
+                        muted={voice.muted}
+                        paused={voice.paused}
+                        error={voice.error}
+                        speechRate={voice.speechRate}
+                        speechVolume={voice.speechVolume}
+                        ttsMode={voice.ttsMode}
+                        wakeWordEnabled={voice.wakeWordEnabled}
+                        voiceStatus={voice.voiceStatus}
+                        engineSummary={voice.engineSummary}
+                        onStartConversation={() => {
+                          setBotActive(true);
+                          if (isSleeping) setIsSleeping(false);
+                          void voice.startConversation();
+                        }}
+                        onStopConversation={() => {
+                          setBotActive(false);
+                          voice.stopConversation();
+                        }}
+                        onToggleMic={() => {
+                          if (live.connected) live.toggleMute();
+                          else void voice.toggleMic();
+                        }}
+                        onStopSpeaking={() => voice.stopSpeaking('user')}
+                        onToggleWakeWord={() => void voice.toggleWakeWord()}
+                        onSpeechRateChange={voice.setSpeechRate}
+                        onSpeechVolumeChange={voice.setSpeechVolume}
+                        onTtsModeChange={voice.setTtsMode}
+                        onRecLangChange={voice.setRecLang}
+                        onClearError={() => voice.setError(null)}
+                      />
+                    </div>
+
                     {/* Ask ZEVA Input Row */}
                     <form
                       onSubmit={(e) => {
@@ -2385,17 +2543,29 @@ export function AgentDashboard() {
                       <button
                         type="button"
                         onClick={() => {
-                          if (!live.connected) handleStartAgent();
-                          else live.toggleMute();
+                          if (live.connected) live.toggleMute();
+                          else void voice.toggleMic();
                         }}
                         className={`p-3 rounded-2xl border shrink-0 transition-colors cursor-pointer ${
-                          live.connected && !live.muted
+                          (live.connected && !live.muted) || (voice.conversationActive && !voice.muted)
                             ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200'
                             : 'bg-white/5 border-white/15 text-slate-200 hover:border-cyan-400/50'
                         }`}
-                        title={live.connected ? (live.muted ? 'Unmute Mic' : 'Mute Mic') : 'Start Live Voice'}
+                        title={
+                          voice.isSpeaking
+                            ? 'Interrupt ZEVA'
+                            : voice.conversationActive
+                            ? voice.muted
+                              ? 'Unmute Mic'
+                              : 'Mute Mic'
+                            : 'Start Voice Mic'
+                        }
                       >
-                        {live.muted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                        {(live.connected ? live.muted : voice.conversationActive && voice.muted) ? (
+                          <MicOff className="w-4 h-4" />
+                        ) : (
+                          <Mic className="w-4 h-4" />
+                        )}
                       </button>
                       <input
                         type="text"
@@ -2704,29 +2874,34 @@ export function AgentDashboard() {
                   <button
                     type="button"
                     onClick={handleStartAgent}
-                    disabled={live.connected || live.state === 'connecting'}
+                    disabled={voice.conversationActive}
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white cursor-pointer"
                   >
                     <Play className="w-3.5 h-3.5" />
-                    {live.connected ? t.liveActive : t.startAgent}
+                    {voice.conversationActive ? 'Conversation Active' : t.startAgent}
                   </button>
+                  {voice.voiceStatus?.live.geminiLiveWs && (
+                    <button
+                      type="button"
+                      onClick={handleStartGeminiLive}
+                      disabled={live.connected || live.state === 'connecting'}
+                      className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-xl border border-cyan-400/40 bg-cyan-500/15 text-cyan-100 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      {live.connected ? 'Gemini Live Active' : 'Use Gemini Live'}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={live.togglePause}
-                    disabled={!live.connected}
-                    className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-xl border border-white/15 text-slate-200 disabled:opacity-40 cursor-pointer"
+                    onClick={() => (live.connected ? live.toggleMute() : void voice.toggleMic())}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-xl border border-white/15 text-slate-200 cursor-pointer"
                   >
-                    {live.paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-                    {live.paused ? t.resumeBtn : t.pauseBtn}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={live.toggleMute}
-                    disabled={!live.connected}
-                    className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-xl border border-white/15 text-slate-200 disabled:opacity-40 cursor-pointer"
-                  >
-                    {live.muted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
-                    {live.muted ? t.unmuteMic : t.muteMic}
+                    {(live.connected ? live.muted : voice.muted) ? (
+                      <MicOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Mic className="w-3.5 h-3.5" />
+                    )}
+                    {(live.connected ? live.muted : voice.muted) ? t.unmuteMic : t.muteMic}
                   </button>
                   <button
                     type="button"
@@ -2738,6 +2913,42 @@ export function AgentDashboard() {
                   </button>
                 </div>
               </div>
+
+              <ZevaVoiceBar
+                conversationActive={voice.conversationActive}
+                micPermission={voice.micPermission}
+                online={voice.online}
+                voiceState={voice.voiceState}
+                liveTranscript={voice.liveTranscript}
+                finalTranscript={voice.finalTranscript}
+                detectedLang={voice.detectedLang}
+                recLang={voice.recLang}
+                isSpeaking={voice.isSpeaking}
+                isListening={voice.isListening}
+                isThinking={voice.isThinking}
+                muted={voice.muted}
+                paused={voice.paused}
+                error={voice.error}
+                speechRate={voice.speechRate}
+                speechVolume={voice.speechVolume}
+                ttsMode={voice.ttsMode}
+                wakeWordEnabled={voice.wakeWordEnabled}
+                voiceStatus={voice.voiceStatus}
+                engineSummary={voice.engineSummary}
+                onStartConversation={() => void voice.startConversation()}
+                onStopConversation={() => voice.stopConversation()}
+                onToggleMic={() => {
+                  if (live.connected) live.toggleMute();
+                  else void voice.toggleMic();
+                }}
+                onStopSpeaking={() => voice.stopSpeaking('user')}
+                onToggleWakeWord={() => void voice.toggleWakeWord()}
+                onSpeechRateChange={voice.setSpeechRate}
+                onSpeechVolumeChange={voice.setSpeechVolume}
+                onTtsModeChange={voice.setTtsMode}
+                onRecLangChange={voice.setRecLang}
+                onClearError={() => voice.setError(null)}
+              />
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 <section className="lg:col-span-5 zeva-glass rounded-2xl p-6 flex flex-col items-center gap-4">
@@ -2751,9 +2962,9 @@ export function AgentDashboard() {
                   />
                   <VoiceOrb
                     state={orbState}
-                    audioLevelRef={live.audioLevelRef}
-                    outputLevelRef={live.outputLevelRef}
-                    muted={live.muted}
+                    audioLevelRef={voice.conversationActive && !live.connected ? voice.audioLevelRef : live.audioLevelRef}
+                    outputLevelRef={voice.isSpeaking ? voice.outputLevelRef : live.outputLevelRef}
+                    muted={live.connected ? live.muted : voice.muted}
                     labelOverride={t.stateLabels[orbState]}
                   />
                   <div className="flex items-center gap-1 p-1 rounded-lg bg-[#050B18] border border-white/10">
@@ -2783,7 +2994,7 @@ export function AgentDashboard() {
                       {assistantTranscript && (
                         <button
                           type="button"
-                          onClick={() => void playVoicePreview(assistantTranscript)}
+                          onClick={() => void voice.speakText(assistantTranscript)}
                           className="inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white cursor-pointer"
                         >
                           <Volume2 className="w-3.5 h-3.5" />
