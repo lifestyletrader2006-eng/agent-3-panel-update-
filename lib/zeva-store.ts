@@ -629,6 +629,27 @@ function getStorePath(): string {
   return path.join(dir, 'store.json');
 }
 
+function sanitizeLoadedModelPair(providerId: ProviderId, model: string, fallbackModel: string): string {
+  const m = (model || '').trim();
+  if (!m) return fallbackModel;
+  const lower = m.toLowerCase();
+  const isBareGemini = lower.startsWith('gemini-') || lower.startsWith('models/gemini-');
+  if (providerId === 'openrouter' && !m.includes('/')) {
+    return 'meta-llama/llama-3.3-70b-instruct:free';
+  }
+  if (providerId !== 'gemini' && providerId !== 'openrouter' && isBareGemini) {
+    if (providerId === 'groq') return 'llama-3.3-70b-versatile';
+    if (providerId === 'openai') return 'gpt-4.1-mini';
+    if (providerId === 'anthropic') return 'claude-sonnet-4-20250514';
+    if (providerId === 'together') return 'meta-llama/Llama-3.3-70B-Instruct-Turbo';
+    if (providerId === 'fireworks') return 'accounts/fireworks/models/llama-v3p3-70b-instruct';
+    if (providerId === 'cloudflare') return '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+    if (providerId === 'ollama') return 'llama3.2';
+    return fallbackModel;
+  }
+  return m;
+}
+
 function hydrateDefaults(raw: Partial<ZevaStoreData>): ZevaStoreData {
   const base = createEmptyStore();
   return {
@@ -649,7 +670,21 @@ function hydrateDefaults(raw: Partial<ZevaStoreData>): ZevaStoreData {
       Array.isArray(raw.taskRouting) && raw.taskRouting.length > 0
         ? base.taskRouting.map((def) => {
             const match = raw.taskRouting?.find((r) => r.task === def.task);
-            return match ? { ...def, ...match, requiredCapabilities: def.requiredCapabilities } : def;
+            if (!match) return def;
+            const merged = { ...def, ...match, requiredCapabilities: def.requiredCapabilities };
+            merged.primaryModel = sanitizeLoadedModelPair(
+              merged.primaryProvider,
+              merged.primaryModel,
+              def.primaryProvider === merged.primaryProvider ? def.primaryModel : ''
+            );
+            if (merged.backupProvider !== 'none') {
+              merged.backupModel = sanitizeLoadedModelPair(
+                merged.backupProvider,
+                merged.backupModel,
+                def.backupProvider === merged.backupProvider ? def.backupModel : ''
+              );
+            }
+            return merged;
           })
         : base.taskRouting,
     conversations: Array.isArray(raw.conversations) ? raw.conversations : [],
@@ -664,6 +699,11 @@ function hydrateDefaults(raw: Partial<ZevaStoreData>): ZevaStoreData {
     usageLogs: Array.isArray(raw.usageLogs) ? raw.usageLogs : [],
     searchHistory: Array.isArray(raw.searchHistory) ? raw.searchHistory : [],
   };
+}
+
+export function resetStoreCache(): void {
+  globalStore.__zevaStoreLoaded = false;
+  globalStore.__zevaStoreData = undefined;
 }
 
 export function getStore(): ZevaStoreData {

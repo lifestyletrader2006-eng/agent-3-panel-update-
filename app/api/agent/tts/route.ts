@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { audioAi } from '@/lib/gemini';
+import { createGeminiClient } from '@/lib/gemini';
 import { getConfiguredModels, withTransientRetry } from '@/lib/model-config';
 import { sharedTtsCache, TtsPhraseCache } from '@/lib/tts-cache';
+import { getStore } from '@/lib/zeva-store';
+import { getPrimaryProviderKey } from '@/lib/zeva-vault';
 
 const ALLOWED_VOICES = new Set([
   'Kore',
@@ -15,15 +17,30 @@ const ALLOWED_VOICES = new Set([
 ]);
 
 /**
- * Text-to-Speech route supporting both:
- * - Streaming raw PCM (stream: true) -> 24kHz mono 16-bit LE chunks emitted immediately
- *   as Gemini synthesizes them, drastically reducing time-to-first-audio.
- * - Unary WAV JSON (default) -> backward compatible full audio payload.
+ * Multi-provider Text-to-Speech route:
+ * - Reads Gemini key from Admin Vault OR GEMINI_API_KEY env var (not env-only).
+ * - Supports OpenAI TTS (/v1/audio/speech) when `speech_output` routes to OpenAI
+ *   or when Gemini is absent and an OpenAI key is configured.
+ * - When neither Gemini nor OpenAI TTS key exists, returns a clear 503 telling
+ *   the client to use browser SpeechSynthesis fallback (does NOT pretend Groq/OpenRouter
+ *   have native TTS endpoints).
  */
 export async function POST(req: NextRequest) {
-  if (!process.env.GEMINI_API_KEY) {
+  const store = getStore();
+  const ttsRoute = store.taskRouting.find((r) => r.task === 'speech_output');
+  const geminiKey = getPrimaryProviderKey('gemini');
+  const openaiKey = getPrimaryProviderKey('openai');
+
+  const preferOpenAi =
+    ttsRoute?.primaryProvider === 'openai' || (!geminiKey && Boolean(openaiKey));
+
+  if (!geminiKey && !openaiKey) {
     return NextResponse.json(
-      { error: 'GEMINI_API_KEY is not configured on the server.' },
+      {
+        error:
+          'Server TTS requires a Gemini key (Vault or GEMINI_API_KEY) or an OpenAI key (Vault or OPENAI_API_KEY). OpenRouter and Groq do not expose a built-in TTS endpoint here; use browser SpeechSynthesis fallback.',
+        fallback: 'browser_speech_synthesis',
+      },
       { status: 503 }
     );
   }
@@ -87,7 +104,7 @@ export async function POST(req: NextRequest) {
   const baseCacheKey = TtsPhraseCache.buildKey({
     text,
     language,
-    voice,
+    voice: preferOpenAi ? `openai:${voice}` : voice,
     style: styleKey,
     emotion: emotionKey,
     speechRate: rateNum,
@@ -96,7 +113,7 @@ export async function POST(req: NextRequest) {
   const cached = sharedTtsCache.get(cacheKey);
 
   if (cached) {
-    if (wantStream) {
+    if (wantStream && cached.mimeType === 'audio/l16') {
       const bytes = Buffer.from(cached.audioBase64, 'base64');
       return new Response(bytes, {
         status: 200,
@@ -121,32 +138,84 @@ export async function POST(req: NextRequest) {
     return new NextResponse(null, { status: 499 });
   }
 
+  // OpenAI TTS path (works without GEMINI_API_KEY)
+  if (preferOpenAi && openaiKey) {
+    try {
+      const openAiVoice =
+        voice === 'Charon' || voice === 'Fenrir' || voice === 'Orus' || voice === 'Puck'
+          ? 'alloy'
+          : 'nova';
+      const ttsRes = await fetch(`${openaiKey.baseUrl}/audio/speech`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${openaiKey.apiKey}`,
+          ...openaiKey.customHeaders,
+        },
+        body: JSON.stringify({
+          model: ttsRoute?.primaryProvider === 'openai' && ttsRoute.primaryModel ? ttsRoute.primaryModel : 'gpt-4o-mini-tts',
+          input: text,
+          voice: openAiVoice,
+          response_format: 'mp3',
+        }),
+      });
+      if (!ttsRes.ok) {
+        return NextResponse.json(
+          { error: `OpenAI TTS returned HTTP ${ttsRes.status}.` },
+          { status: ttsRes.status === 429 ? 429 : 502 }
+        );
+      }
+      const arr = Buffer.from(await ttsRes.arrayBuffer());
+      const audioBase64 = arr.toString('base64');
+      sharedTtsCache.set(cacheKey, text, { audioBase64, mimeType: 'audio/mpeg', voice: openAiVoice });
+      return NextResponse.json(
+        {
+          audioBase64,
+          mimeType: 'audio/mpeg',
+          voice: openAiVoice,
+          providerId: 'openai',
+          cached: false,
+          latencyMs: Date.now() - start,
+        },
+        { headers: { 'X-Zeva-Route': 'openai:tts' } }
+      );
+    } catch (err) {
+      return NextResponse.json(
+        { error: err instanceof Error ? err.message.slice(0, 180) : 'OpenAI TTS error' },
+        { status: 502 }
+      );
+    }
+  }
+
+  // Gemini TTS path (reads key from Admin Vault OR GEMINI_API_KEY env var)
+  if (!geminiKey) {
+    return NextResponse.json(
+      { error: 'No Gemini TTS key found in Vault or environment.', fallback: 'browser_speech_synthesis' },
+      { status: 503 }
+    );
+  }
+
+  const audioAi = createGeminiClient(geminiKey.apiKey, { apiVersion: 'v1beta' });
   const { ttsModel } = getConfiguredModels();
+  const activeTtsModel =
+    ttsRoute?.primaryProvider === 'gemini' && ttsRoute.primaryModel
+      ? ttsRoute.primaryModel
+      : ttsModel;
 
   if (wantStream) {
     try {
       const stream = await audioAi.interactions.create({
-        model: ttsModel,
+        model: activeTtsModel,
         input: [
           {
             type: 'text',
             text,
-            annotations: [
-              {
-                type: 'speech_metadata',
-                style: stylePrompt,
-              },
-            ],
+            annotations: [{ type: 'speech_metadata', style: stylePrompt }],
           },
         ],
         response_format: { type: 'audio' },
         generation_config: {
-          speech_config: [
-            {
-              language,
-              voice,
-            },
-          ],
+          speech_config: [{ language, voice }],
         },
         stream: true,
         store: false,
@@ -200,6 +269,7 @@ export async function POST(req: NextRequest) {
           'Content-Type': 'application/octet-stream',
           'X-Audio-Format': 'pcm_l16_24000',
           'X-Audio-Cached': 'false',
+          'X-Zeva-Route': `gemini:${activeTtsModel}`,
           'Cache-Control': 'no-cache, no-transform',
         },
       });
@@ -221,27 +291,17 @@ export async function POST(req: NextRequest) {
     const { result: interaction } = await withTransientRetry(
       () =>
         audioAi.interactions.create({
-          model: ttsModel,
+          model: activeTtsModel,
           input: [
             {
               type: 'text',
               text,
-              annotations: [
-                {
-                  type: 'speech_metadata',
-                  style: stylePrompt,
-                },
-              ],
+              annotations: [{ type: 'speech_metadata', style: stylePrompt }],
             },
           ],
           response_format: { type: 'audio' },
           generation_config: {
-            speech_config: [
-              {
-                language,
-                voice,
-              },
-            ],
+            speech_config: [{ language, voice }],
           },
           store: false,
         }),
@@ -250,26 +310,23 @@ export async function POST(req: NextRequest) {
 
     const audio = interaction.output_audio;
     if (!audio?.data) {
-      return NextResponse.json(
-        { error: 'Gemini TTS returned no audio payload.' },
-        { status: 502 }
-      );
+      return NextResponse.json({ error: 'Gemini TTS returned no audio payload.' }, { status: 502 });
     }
 
     const mimeType = audio.mime_type || 'audio/wav';
-    sharedTtsCache.set(cacheKey, text, {
-      audioBase64: audio.data,
-      mimeType,
-      voice,
-    });
+    sharedTtsCache.set(cacheKey, text, { audioBase64: audio.data, mimeType, voice });
 
-    return NextResponse.json({
-      audioBase64: audio.data,
-      mimeType,
-      voice,
-      cached: false,
-      latencyMs: Date.now() - start,
-    });
+    return NextResponse.json(
+      {
+        audioBase64: audio.data,
+        mimeType,
+        voice,
+        providerId: 'gemini',
+        cached: false,
+        latencyMs: Date.now() - start,
+      },
+      { headers: { 'X-Zeva-Route': `gemini:${activeTtsModel}` } }
+    );
   } catch (err) {
     const message = err instanceof Error ? err.message.slice(0, 220) : 'TTS error';
     const isQuota = message.includes('429') || message.includes('RESOURCE_EXHAUSTED');

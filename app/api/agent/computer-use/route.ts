@@ -1,74 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { ai } from '@/lib/gemini';
-import { getConfiguredModels, withTransientRetry } from '@/lib/model-config';
+import { extractJsonObject, runBrainTask } from '@/lib/zeva-orchestrator';
 
 const ALLOWED_APPS = new Set(['paint', 'excel', 'powerpoint', 'word', 'chrome']);
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
-const PLAN_SCHEMA = {
-  type: 'object',
-  properties: {
-    app_detected: { type: 'string' },
-    summary: { type: 'string' },
-    visible_controls: {
-      type: 'array',
-      items: { type: 'string' },
-    },
-    plan_steps: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          title: { type: 'string' },
-          method: { type: 'string' },
-          detail: { type: 'string' },
-        },
-        required: ['title', 'method', 'detail'],
-      },
-    },
-    safety_warnings: {
-      type: 'array',
-      items: { type: 'string' },
-    },
-    verification_hint: { type: 'string' },
-  },
-  required: [
-    'app_detected',
-    'summary',
-    'visible_controls',
-    'plan_steps',
-    'safety_warnings',
-    'verification_hint',
-  ],
-} as const;
-
-const VERIFY_SCHEMA = {
-  type: 'object',
-  properties: {
-    verified: { type: 'boolean' },
-    confidence: { type: 'number' },
-    summary: { type: 'string' },
-    issues: {
-      type: 'array',
-      items: { type: 'string' },
-    },
-    recovery_suggestion: { type: 'string' },
-  },
-  required: ['verified', 'confidence', 'summary', 'issues', 'recovery_suggestion'],
-} as const;
-
 /**
- * Gemini Vision semantic planning & post-action verification route for ZEVA Computer-Use.
- * Never fabricates output, never transcribes passwords/OTPs, and keeps GEMINI_API_KEY server-side.
+ * Multi-provider Computer-Use planning & post-action verification route.
+ * Routes through `computer_use_planning` (or vision-checked when screenshot is attached).
+ * Never requires GEMINI_API_KEY when another capable provider is configured.
  */
 export async function POST(req: NextRequest) {
-  if (!process.env.GEMINI_API_KEY) {
-    return NextResponse.json(
-      { error: 'GEMINI_API_KEY is not configured on the server. Check Settings > Secrets.' },
-      { status: 503 }
-    );
-  }
-
   let body: {
     mode?: unknown;
     app?: unknown;
@@ -148,90 +89,47 @@ export async function POST(req: NextRequest) {
     `Respond in ${language}.`,
   ].join('\n\n');
 
-  const inputParts: Array<
-    { type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }
-  > = [];
-  if (rawBase64) {
-    inputParts.push({ type: 'image', mime_type: mimeType, data: rawBase64 });
-  }
-  inputParts.push({
-    type: 'text',
-    text:
+  const jsonContract =
+    mode === 'plan'
+      ? 'Respond ONLY with valid JSON: { app_detected, summary, visible_controls: string[], plan_steps: [{ title, method, detail }], safety_warnings: string[], verification_hint }.'
+      : 'Respond ONLY with valid JSON: { verified: boolean, confidence: number, summary, issues: string[], recovery_suggestion }.';
+
+  const brainRes = await runBrainTask({
+    task: rawBase64 ? 'screen_understanding' : 'computer_use_planning',
+    systemInstruction: `You are ZEVA Computer-Use Vision Planner. Prefer semantic UI controls and safe file workflows over fixed screen coordinates. Never instruct shell commands, registry edits, password/OTP entry, or CAPTCHA bypasses. Never claim verified=true without concrete visible evidence. ${jsonContract}`,
+    userPrompt:
       mode === 'plan'
         ? `${contextLines}\n\nCreate a concise, safe, semantic-first execution plan (prefer UIA controls/native files over fixed coordinates). Keep plan_steps between 2 and 6 steps. Warn if any password/OTP/sensitive area appears and NEVER transcribe secrets.`
         : `${contextLines}\n\nVerify strictly from the provided screenshot/context whether the goal appears completed. If uncertain or no screenshot confirms it, set verified=false and explain what is missing in issues and recovery_suggestion.`,
+    imageBase64: rawBase64 || undefined,
+    imageMimeType: mimeType,
+    jsonMode: true,
   });
 
-  const { textModel } = getConfiguredModels();
-  const schema = mode === 'plan' ? PLAN_SCHEMA : VERIFY_SCHEMA;
-
-  try {
-    const { result: interaction, attempts } = await withTransientRetry(
-      () =>
-        ai.interactions.create({
-          model: textModel,
-          input: inputParts,
-          system_instruction:
-            'You are ZEVA Computer-Use Vision Planner. Prefer semantic UI controls and safe file workflows over fixed screen coordinates. Never instruct shell commands, registry edits, password/OTP entry, or CAPTCHA bypasses. Never claim verified=true without concrete visible evidence.',
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema,
-          },
-          store: false,
-        }),
-      { maxRetries: 2, baseDelayMs: 450 }
-    );
-
-    const rawText = interaction.output_text?.trim() || '';
-    if (!rawText) {
-      return NextResponse.json(
-        { error: 'Vision planner returned an empty response.' },
-        { status: 502 }
-      );
-    }
-
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(rawText) as Record<string, unknown>;
-    } catch {
-      return NextResponse.json(
-        { error: 'Vision planner returned invalid JSON.' },
-        { status: 502 }
-      );
-    }
-
-    return NextResponse.json({
-      ok: true,
-      mode,
-      model: textModel,
-      attempts,
-      ...parsed,
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const status =
-      msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
-        ? 429
-        : msg.includes('404')
-        ? 404
-        : msg.includes('503') || msg.toUpperCase().includes('UNAVAILABLE')
-        ? 503
-        : msg.includes('401') || msg.includes('PERMISSION_DENIED')
-        ? 401
-        : 502;
+  if (!brainRes.ok || !brainRes.text) {
     return NextResponse.json(
-      {
-        error:
-          status === 429
-            ? 'Gemini Vision quota reached (429). Please retry in a moment.'
-            : status === 404
-            ? `Configured model "${textModel}" was not found (404).`
-            : status === 503
-            ? 'Gemini Vision is temporarily unavailable (503).'
-            : `Computer-use vision request failed: ${msg.slice(0, 200)}`,
-      },
-      { status }
+      { error: brainRes.error || 'No configured AI provider supports this computer-use request.' },
+      { status: 503 }
     );
   }
+
+  const parsed = extractJsonObject<Record<string, unknown>>(brainRes.text);
+  if (!parsed) {
+    return NextResponse.json(
+      { error: 'Configured AI provider returned invalid JSON for computer-use planning.' },
+      { status: 502 }
+    );
+  }
+
+  return NextResponse.json(
+    {
+      ok: true,
+      mode,
+      providerId: brainRes.providerId,
+      model: `${brainRes.providerId}:${brainRes.model}`,
+      attempts: brainRes.attempts,
+      ...parsed,
+    },
+    { headers: { 'X-Zeva-Route': `${brainRes.providerId}:${brainRes.model}` } }
+  );
 }

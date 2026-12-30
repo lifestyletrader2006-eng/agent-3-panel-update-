@@ -12,6 +12,9 @@ import {
   type LiveServerMessage,
 } from '@google/genai';
 import { getConfiguredModels } from './lib/model-config';
+import { runInternetResearch } from './lib/zeva-orchestrator';
+import { getStore } from './lib/zeva-store';
+import { getPrimaryProviderKey, validateProviderModel } from './lib/zeva-vault';
 
 const dev = process.env.NODE_ENV !== 'production';
 const port = Number.parseInt(process.env.PORT || '3000', 10);
@@ -41,23 +44,17 @@ const ALLOWED_SHAPES = new Set([
   'line',
 ]);
 
-const { liveModel: CONFIGURED_LIVE_MODEL, textModel: CONFIGURED_TEXT_MODEL } = getConfiguredModels();
+const { liveModel: CONFIGURED_LIVE_MODEL } = getConfiguredModels();
 
-// Dedicated module-scope clients (never expose GEMINI_API_KEY to browser)
-const liveAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
-
-const searchAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
+function createLiveClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+    },
+  });
+}
 
 function buildSystemInstruction(opts: {
   voiceStyle?: string;
@@ -217,60 +214,19 @@ async function runLiveWebSearch(query: string): Promise<{
   sources: Array<{ title: string; url: string }>;
   unavailable: boolean;
 }> {
-  try {
-    const interaction = await searchAi.interactions.create({
-      model: CONFIGURED_TEXT_MODEL,
-      input: `Search the web for: "${query}". Give a factual 2-3 sentence summary in simple natural Hindi. Do not invent facts.`,
-      tools: [{ type: 'google_search' }],
-      store: false,
-    });
-
-    const summary = interaction.output_text?.trim() || '';
-    const sources: Array<{ title: string; url: string }> = [];
-    const seen = new Set<string>();
-
-    for (const step of interaction.steps ?? []) {
-      if (step.type === 'model_output') {
-        for (const block of step.content ?? []) {
-          if (block.type === 'text') {
-            for (const ann of block.annotations ?? []) {
-              if (ann.type === 'url_citation' && ann.url) {
-                try {
-                  const u = new URL(ann.url);
-                  if ((u.protocol === 'https:' || u.protocol === 'http:') && !seen.has(u.href)) {
-                    seen.add(u.href);
-                    sources.push({
-                      title: (ann.title || u.hostname).slice(0, 120),
-                      url: u.href,
-                    });
-                  }
-                } catch {
-                  // Ignore invalid URLs
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    if (!summary && sources.length === 0) {
-      return {
-        summary: 'Automatic web research returned no results. Offer to open Google Search directly.',
-        sources: [],
-        unavailable: true,
-      };
-    }
-
-    return { summary, sources: sources.slice(0, 6), unavailable: false };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message.slice(0, 160) : 'Search unavailable';
+  const res = await runInternetResearch(query, 'simple natural Hindi');
+  if (!res.ok) {
     return {
-      summary: `Automatic web search is unavailable right now (${msg}). Tell the user clearly and offer to open Google Search directly.`,
+      summary: `Automatic web search is unavailable right now (${res.error || 'Search unavailable'}). Tell the user clearly and offer to open Google Search directly.`,
       sources: [],
       unavailable: true,
     };
   }
+  return {
+    summary: res.summary || 'No web summary returned.',
+    sources: res.sources.slice(0, 6),
+    unavailable: !res.grounded && res.sources.length === 0,
+  };
 }
 
 function sendSafe(ws: WebSocket, payload: Record<string, unknown>) {
@@ -349,15 +305,26 @@ async function bootstrap() {
   });
 
   wss.on('connection', (clientWs: WebSocket, req: http.IncomingMessage) => {
-    if (!process.env.GEMINI_API_KEY) {
+    const geminiKey = getPrimaryProviderKey('gemini');
+    if (!geminiKey) {
       sendSafe(clientWs, {
         type: 'error',
-        code: 'MISSING_KEY',
-        message: 'GEMINI_API_KEY is not configured on the server. Add it in AI Studio Settings > Secrets.',
+        code: 'MISSING_LIVE_KEY',
+        message:
+          'Real-time bidirectional Voice Conversation requires a Google Gemini key (Admin Vault or GEMINI_API_KEY). Text chat and routed tasks still work via your configured OpenRouter/Groq/OpenAI/Anthropic provider.',
       });
-      clientWs.close(1011, 'Missing server key');
+      clientWs.close(1011, 'Missing Gemini Live key');
       return;
     }
+
+    const liveAi = createLiveClient(geminiKey.apiKey);
+    const voiceRoute = getStore().taskRouting.find((r) => r.task === 'voice_conversation');
+    const requestedLiveModel =
+      voiceRoute?.primaryProvider === 'gemini' && voiceRoute.primaryModel
+        ? voiceRoute.primaryModel
+        : CONFIGURED_LIVE_MODEL;
+    const liveModelCheck = validateProviderModel('gemini', requestedLiveModel);
+    const activeLiveModel = liveModelCheck.ok ? liveModelCheck.model : CONFIGURED_LIVE_MODEL;
 
     const q = parse(req.url || '', true).query;
     const requestedVoice = typeof q.voice === 'string' ? q.voice : 'Kore';
@@ -394,7 +361,7 @@ async function bootstrap() {
 
     const sessionPromise = liveAi.live
       .connect({
-        model: CONFIGURED_LIVE_MODEL,
+        model: activeLiveModel,
         config: {
           responseModalities: [Modality.AUDIO],
           thinkingConfig: {
@@ -420,7 +387,7 @@ async function bootstrap() {
           onopen: () => {
             sendSafe(clientWs, {
               type: 'connected',
-              model: CONFIGURED_LIVE_MODEL,
+              model: activeLiveModel,
               voiceName,
               voiceStyle,
               answerLength,

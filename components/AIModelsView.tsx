@@ -60,7 +60,16 @@ export function AIModelsView() {
             setFeatureReadiness(data.featureReadiness);
           }
           if (Array.isArray(data.routing) && data.routing.length > 0) {
-            setRouting(data.routing);
+            setRouting(
+              data.routing.map((row: Record<string, unknown>) => ({
+                task: String(row.task || '') as TaskRoutingPreference['task'],
+                label: String(row.label || row.task || ''),
+                description: String(row.description || ''),
+                primaryProvider: String(row.primaryProvider || 'gemini') as AIProviderId,
+                fallbackProvider: String(row.backupProvider ?? row.fallbackProvider ?? 'none') as AIProviderId | 'none',
+                selectedModel: String(row.primaryModel ?? row.selectedModel ?? ''),
+              }))
+            );
           }
         } else {
           setError('Could not load provider statuses.');
@@ -84,17 +93,21 @@ export function AIModelsView() {
   ) => {
     setSaveMessage(null);
     setRouting((prev) =>
-      prev.map((row) =>
-        row.task === task
-          ? {
-              ...row,
-              [field]:
-                field === 'selectedModel'
-                  ? value
-                  : (value as AIProviderId | 'none'),
-            }
-          : row
-      )
+      prev.map((row) => {
+        if (row.task !== task) return row;
+        if (field === 'primaryProvider') {
+          const prov = providers.find((p) => p.id === value);
+          return {
+            ...row,
+            primaryProvider: value as AIProviderId,
+            selectedModel: prov?.recommendedModels?.[0] || (prov as { defaultModels?: string[] } | undefined)?.defaultModels?.[0] || '',
+          };
+        }
+        return {
+          ...row,
+          [field]: field === 'selectedModel' ? value : (value as AIProviderId | 'none'),
+        };
+      })
     );
   };
 
@@ -102,22 +115,39 @@ export function AIModelsView() {
     setSaving(true);
     setSaveMessage(null);
     try {
+      const payload = routing.map((r) => ({
+        task: r.task,
+        primaryProvider: r.primaryProvider,
+        primaryModel: r.selectedModel,
+        backupProvider: r.fallbackProvider,
+      }));
       const res = await fetch('/api/providers', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ routing }),
+        body: JSON.stringify({ routing: payload }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
-        routing?: TaskRoutingPreference[];
+        routing?: Array<Record<string, unknown>>;
         error?: string;
       };
       if (!res.ok || !data.ok) {
         setSaveMessage({ ok: false, text: data.error || 'Could not save routing preferences.' });
         return;
       }
-      if (Array.isArray(data.routing)) setRouting(data.routing);
-      setSaveMessage({ ok: true, text: 'Task routing saved on server (no API keys stored).' });
+      if (Array.isArray(data.routing)) {
+        setRouting(
+          data.routing.map((row) => ({
+            task: String(row.task || '') as TaskRoutingPreference['task'],
+            label: String(row.label || row.task || ''),
+            description: String(row.description || ''),
+            primaryProvider: String(row.primaryProvider || 'gemini') as AIProviderId,
+            fallbackProvider: String(row.backupProvider ?? row.fallbackProvider ?? 'none') as AIProviderId | 'none',
+            selectedModel: String(row.primaryModel ?? row.selectedModel ?? ''),
+          }))
+        );
+      }
+      setSaveMessage({ ok: true, text: 'Task routing saved persistently on server (Admin session required).' });
     } catch {
       setSaveMessage({ ok: false, text: 'Network error while saving routing preferences.' });
     } finally {

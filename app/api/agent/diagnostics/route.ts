@@ -1,93 +1,87 @@
 import { NextResponse } from 'next/server';
-import { ai } from '@/lib/gemini';
-import { getConfiguredModels, withTransientRetry } from '@/lib/model-config';
+import { getConfiguredModels } from '@/lib/model-config';
+import { runBrainTask } from '@/lib/zeva-orchestrator';
+import { getStore } from '@/lib/zeva-store';
+import { getCandidateKeysForProvider, getProviderStatusesSummary } from '@/lib/zeva-vault';
+
+export const dynamic = 'force-dynamic';
 
 export async function GET() {
   const models = getConfiguredModels();
-  const hasKey = Boolean(process.env.GEMINI_API_KEY);
-  if (!hasKey) {
+  const statuses = getProviderStatusesSummary();
+  const configuredProviders = statuses.filter((p) => p.configured);
+  const hasAnyTextProvider = configuredProviders.some((p) => p.defaultCapabilities.text);
+  const hasGeminiKey = getCandidateKeysForProvider('gemini').length > 0;
+  const hasOpenAiKey = getCandidateKeysForProvider('openai').length > 0;
+  const store = getStore();
+  const chatRoute = store.taskRouting.find((r) => r.task === 'general_chat');
+
+  if (!hasAnyTextProvider) {
     return NextResponse.json(
       {
         ok: false,
         keyConfigured: false,
-        textModel: { id: models.textModel, available: false, latencyMs: null },
+        configuredProviders: [],
+        textModel: {
+          id: chatRoute ? `${chatRoute.primaryProvider}:${chatRoute.primaryModel}` : models.textModel,
+          available: false,
+          latencyMs: null,
+        },
         liveModel: { id: models.liveModel, ready: false },
         ttsModel: { id: models.ttsModel, ready: false },
         modelWarnings: models.warnings,
-        error: 'GEMINI_API_KEY is not set. Add it in AI Studio Settings > Secrets.',
+        error:
+          'No AI provider is configured. Add OpenRouter, Groq, OpenAI, Anthropic, or Gemini in Admin Dashboard -> API Key Vault or server environment variables.',
       },
       { status: 503 }
     );
   }
 
   const start = Date.now();
-  try {
-    const { result: interaction, attempts } = await withTransientRetry(
-      () =>
-        ai.interactions.create({
-          model: models.textModel,
-          input: 'Reply with exactly: OK',
-          generation_config: { thinking_level: 'minimal' },
-          store: false,
-        }),
-      { maxRetries: 1, baseDelayMs: 400 }
-    );
-    const latencyMs = Date.now() - start;
-    const text = interaction.output_text?.trim() || '';
+  const res = await runBrainTask({
+    task: 'general_chat',
+    systemInstruction: 'Reply with exactly: OK',
+    userPrompt: 'OK',
+    maxTokensOverride: 24,
+  });
+  const latencyMs = Date.now() - start;
 
-    return NextResponse.json({
-      ok: Boolean(text),
+  return NextResponse.json(
+    {
+      ok: res.ok,
       keyConfigured: true,
-      attempts,
+      configuredProviders: configuredProviders.map((p) => p.id),
+      attempts: res.attempts,
+      usedFallback: res.usedFallback,
       modelWarnings: models.warnings,
       textModel: {
-        id: models.textModel,
-        available: Boolean(text),
+        id: `${res.providerId}:${res.model}`,
+        providerId: res.providerId,
+        model: res.model,
+        available: res.ok,
         latencyMs,
-        reply: text.slice(0, 40),
+        reply: res.text.slice(0, 40),
       },
       liveModel: {
         id: models.liveModel,
-        ready: true,
+        ready: hasGeminiKey,
         endpoint: '/api/live-ws',
+        note: hasGeminiKey
+          ? 'Ready via Gemini Live API.'
+          : 'Live bidirectional audio requires a Gemini key (Vault or GEMINI_API_KEY). Text/chat routing remains active via configured providers.',
       },
       ttsModel: {
-        id: models.ttsModel,
-        ready: true,
+        id: hasGeminiKey ? models.ttsModel : hasOpenAiKey ? 'openai:gpt-4o-mini-tts' : 'browser-speech-synthesis',
+        ready: hasGeminiKey || hasOpenAiKey,
+        note: hasGeminiKey
+          ? 'Ready via Gemini TTS.'
+          : hasOpenAiKey
+          ? 'Ready via OpenAI TTS.'
+          : 'Server TTS requires a Gemini or OpenAI key; browser SpeechSynthesis remains available client-side.',
       },
+      error: res.ok ? undefined : res.error,
       checkedAt: new Date().toISOString(),
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const isQuota = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
-    const isAuth =
-      msg.includes('401') || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED');
-    const is503 = msg.includes('503') || msg.toUpperCase().includes('UNAVAILABLE');
-
-    return NextResponse.json(
-      {
-        ok: false,
-        keyConfigured: true,
-        modelWarnings: models.warnings,
-        textModel: { id: models.textModel, available: false, latencyMs: Date.now() - start },
-        liveModel: { id: models.liveModel, ready: false },
-        ttsModel: { id: models.ttsModel, ready: false },
-        errorCode: isQuota
-          ? 'QUOTA_EXCEEDED'
-          : isAuth
-          ? 'AUTH_ERROR'
-          : is503
-          ? 'SERVICE_UNAVAILABLE'
-          : 'API_ERROR',
-        error: isQuota
-          ? 'Quota limit reached (429). Wait a moment or check your billing tier in Settings > Secrets.'
-          : isAuth
-          ? 'Invalid or unauthorized Gemini API key. Check AI Studio Settings > Secrets.'
-          : is503
-          ? 'Gemini model temporarily returned 503 Unavailable. Please retry shortly.'
-          : msg.slice(0, 220),
-      },
-      { status: isQuota ? 429 : isAuth ? 401 : is503 ? 503 : 502 }
-    );
-  }
+    },
+    { status: res.ok ? 200 : 502 }
+  );
 }

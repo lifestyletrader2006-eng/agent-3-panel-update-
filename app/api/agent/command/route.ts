@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { ai } from '@/lib/gemini';
 import { tryInstantCommandPlan } from '@/lib/fast-command-router';
-import { getConfiguredModels, withTransientRetry } from '@/lib/model-config';
 import { verifyAdvanceOrAdminSession } from '@/lib/zeva-auth';
-import { runBrainTask } from '@/lib/zeva-orchestrator';
-import { appendUsageLog, getStore, persistStore, type BrainTaskCategory } from '@/lib/zeva-store';
+import {
+  classifyBrainTask,
+  extractJsonObject,
+  runBrainTask,
+  runInternetResearch,
+} from '@/lib/zeva-orchestrator';
+import { getStore, persistStore, type BrainTaskCategory } from '@/lib/zeva-store';
 import { getProviderStatusesSummary } from '@/lib/zeva-vault';
 import type {
   ActionType,
@@ -330,181 +333,55 @@ export async function POST(req: NextRequest) {
     .filter(Boolean)
     .join('\n\n');
 
-  const taskCategory: BrainTaskCategory =
-    answerLength === 'detailed' ? 'complex_reasoning' : 'general_chat';
-  const routeRule = store.taskRouting.find((r) => r.task === taskCategory);
+  const taskCategory: BrainTaskCategory = classifyBrainTask(userText, answerLength);
+  const jsonContract =
+    'Respond ONLY with a valid JSON object containing keys: action_type (open_app|paint_draw|web_search|answer_question|create_document|open_downloads_video|browser_guide|read_screen|unsupported), target_app (paint|chrome|notepad|calculator|""), draw_shape (house|house_scene|tree|car|flower|star|circle|square|line|""), search_query, official_url, response_hi, response_en, plan_summary.';
 
-  // Use the centralized Multi-Provider Orchestrator when routing selects a non-Gemini provider
-  // OR when Gemini env key is absent (using Vault keys with rotation & fallback).
-  const shouldUseOrchestrator =
-    (routeRule && routeRule.enabled && routeRule.primaryProvider !== 'gemini') ||
-    !process.env.GEMINI_API_KEY?.trim();
+  const brainRes = await runBrainTask({
+    task: taskCategory,
+    systemInstruction: `${fullSystem}\n\n${jsonContract}`,
+    userPrompt: fullInput,
+    jsonMode: true,
+  });
 
-  if (shouldUseOrchestrator) {
-    const jsonContract =
-      'Respond ONLY with a valid JSON object containing keys: action_type (open_app|paint_draw|web_search|answer_question|create_document|open_downloads_video|browser_guide|read_screen|unsupported), target_app (paint|chrome|notepad|calculator|""), draw_shape (house|house_scene|tree|car|flower|star|circle|square|line|""), search_query, official_url, response_hi, response_en, plan_summary.';
-    const brainRes = await runBrainTask({
-      task: taskCategory,
-      systemInstruction: `${fullSystem}\n\n${jsonContract}`,
-      userPrompt: fullInput,
-      jsonMode: true,
-    });
-
-    if (brainRes.ok && brainRes.text) {
-      let outPlan: AgentPlanResponse & { suggested_zeva_state?: string; permission_denied?: boolean };
-      try {
-        const cleaned = brainRes.text.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-        const parsedExt = JSON.parse(cleaned) as Partial<AgentPlanResponse>;
-        const actionType: ActionType = ALLOWED_ACTION_SET.has(parsedExt.action_type || '')
-          ? (parsedExt.action_type as ActionType)
-          : 'answer_question';
-        outPlan = {
-          action_type: actionType,
-          target_app: (ALLOWED_APP_SET.has(parsedExt.target_app || '') ? parsedExt.target_app : '') as AllowedApp | '',
-          draw_shape: (ALLOWED_SHAPE_SET.has(parsedExt.draw_shape || '') ? parsedExt.draw_shape : '') as AllowedShape | '',
-          search_query: typeof parsedExt.search_query === 'string' ? parsedExt.search_query.slice(0, 300) : '',
-          response_hi:
-            typeof parsedExt.response_hi === 'string' && parsedExt.response_hi.trim()
-              ? parsedExt.response_hi.trim()
-              : brainRes.text.slice(0, 600),
-          response_en:
-            typeof parsedExt.response_en === 'string' && parsedExt.response_en.trim()
-              ? parsedExt.response_en.trim()
-              : brainRes.text.slice(0, 400),
-          plan_summary:
-            typeof parsedExt.plan_summary === 'string' && parsedExt.plan_summary.trim()
-              ? parsedExt.plan_summary.trim()
-              : `Handled via ${brainRes.providerId} (${brainRes.model}).`,
-          sources: [],
-          knowledge_used: knowledgeTitles.length > 0 ? knowledgeTitles : undefined,
-          suggested_zeva_state:
-            actionType === 'paint_draw'
-              ? 'DRAWING'
-              : actionType === 'web_search'
-              ? 'SEARCHING'
-              : actionType === 'open_app' || actionType === 'create_document' || actionType === 'open_downloads_video'
-              ? 'WORKING'
-              : 'HAPPY',
-        };
-      } catch {
-        outPlan = {
-          action_type: 'answer_question',
-          target_app: '',
-          draw_shape: '',
-          search_query: '',
-          response_hi: brainRes.text.slice(0, 600),
-          response_en: brainRes.text.slice(0, 400),
-          plan_summary: `Replied via ${brainRes.providerId} (${brainRes.model}).`,
-          sources: [],
-          suggested_zeva_state: 'HAPPY',
-        };
-      }
-
-      const checked = enforceAdvancePermission(outPlan, advanceUnlocked);
-      const latencyMs = Date.now() - reqStart;
-      persistWebTurn(conversationId, userText, checked.response_hi || checked.response_en, {
-        providerUsed: brainRes.providerId,
-        modelUsed: brainRes.model,
-        latencyMs,
-      });
-      return NextResponse.json(
-        {
-          ...checked,
-          latencyMs,
-          modelUsed: `${brainRes.providerId}:${brainRes.model}`,
-          fastPath: false,
-        },
-        { headers: { 'X-Zeva-Route': `${brainRes.providerId}:${brainRes.model}` } }
-      );
-    }
-
-    if (!process.env.GEMINI_API_KEY?.trim()) {
-      return NextResponse.json(
-        { error: brainRes.error || 'Configured AI providers failed and GEMINI_API_KEY is not set.' },
-        { status: 502 }
-      );
-    }
+  if (!brainRes.ok || !brainRes.text) {
+    const status =
+      brainRes.error?.includes('429')
+        ? 429
+        : brainRes.error?.includes('401')
+        ? 401
+        : 503;
+    return NextResponse.json(
+      {
+        error:
+          brainRes.error ||
+          'No configured AI provider could fulfill this request. Configure OpenRouter, Groq, OpenAI, Anthropic, or Gemini in Admin Dashboard -> API Key Vault.',
+        task: taskCategory,
+        providerId: brainRes.providerId,
+        model: brainRes.model,
+        attempts: brainRes.attempts,
+      },
+      { status }
+    );
   }
 
-  const { textModel, fastTextModel } = getConfiguredModels();
-  const activeModel = answerLength === 'detailed' ? textModel : fastTextModel;
-  const activeThinking = answerLength === 'detailed' ? 'low' : 'minimal';
+  const parsed = extractJsonObject<Partial<AgentPlanResponse>>(brainRes.text);
+  let result: AgentPlanResponse & {
+    detected_emotion?: string;
+    suggested_zeva_state?: string;
+    permission_denied?: boolean;
+  };
 
-  try {
-    const { result: interaction } = await withTransientRetry(
-      () =>
-        ai.interactions.create({
-          model: activeModel,
-          input: fullInput,
-          system_instruction: fullSystem,
-          store: false,
-          generation_config: {
-            thinking_level: activeThinking,
-          },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
-              type: 'object',
-              properties: {
-                action_type: {
-                  type: 'string',
-                  enum: [
-                    'open_app',
-                    'paint_draw',
-                    'web_search',
-                    'answer_question',
-                    'create_document',
-                    'open_downloads_video',
-                    'browser_guide',
-                    'read_screen',
-                    'unsupported',
-                  ],
-                },
-                target_app: {
-                  type: 'string',
-                  enum: ['paint', 'chrome', 'notepad', 'calculator', ''],
-                },
-                draw_shape: {
-                  type: 'string',
-                  enum: ['house', 'house_scene', 'tree', 'car', 'flower', 'star', 'circle', 'square', 'line', ''],
-                },
-                search_query: { type: 'string' },
-                official_url: { type: 'string' },
-                response_hi: { type: 'string' },
-                response_en: { type: 'string' },
-                plan_summary: { type: 'string' },
-              },
-              required: [
-                'action_type',
-                'target_app',
-                'draw_shape',
-                'search_query',
-                'response_hi',
-                'response_en',
-                'plan_summary',
-              ],
-            },
-          },
-        }),
-      { maxRetries: 1, baseDelayMs: 250 }
-    );
-
-    const rawJson = interaction.output_text?.trim() || '{}';
-    const parsed = JSON.parse(rawJson) as Partial<AgentPlanResponse>;
-
+  if (parsed) {
     const actionType: ActionType = ALLOWED_ACTION_SET.has(parsed.action_type || '')
       ? (parsed.action_type as ActionType)
-      : 'unsupported';
-
+      : 'answer_question';
     const targetApp: AllowedApp | '' = ALLOWED_APP_SET.has(parsed.target_app || '')
       ? (parsed.target_app as AllowedApp)
       : '';
-
     const drawShape: AllowedShape | '' = ALLOWED_SHAPE_SET.has(parsed.draw_shape || '')
       ? (parsed.draw_shape as AllowedShape)
       : '';
-
     const officialUrl = (() => {
       if (typeof parsed.official_url !== 'string' || !parsed.official_url.trim()) return '';
       try {
@@ -521,11 +398,7 @@ export async function POST(req: NextRequest) {
       }
     })();
 
-    let result: AgentPlanResponse & {
-      detected_emotion?: string;
-      suggested_zeva_state?: string;
-      permission_denied?: boolean;
-    } = {
+    result = {
       action_type: actionType,
       target_app: targetApp,
       draw_shape: drawShape,
@@ -534,15 +407,15 @@ export async function POST(req: NextRequest) {
       response_hi:
         typeof parsed.response_hi === 'string' && parsed.response_hi.trim()
           ? parsed.response_hi.trim()
-          : 'जी, ज़ेवा आपकी सहायता के लिए तैयार है।',
+          : brainRes.text.slice(0, 600),
       response_en:
         typeof parsed.response_en === 'string' && parsed.response_en.trim()
           ? parsed.response_en.trim()
-          : 'ZEVA is ready to help.',
+          : brainRes.text.slice(0, 400),
       plan_summary:
         typeof parsed.plan_summary === 'string' && parsed.plan_summary.trim()
           ? parsed.plan_summary.trim()
-          : 'Processed your request.',
+          : `Handled via ${brainRes.providerId} (${brainRes.model}).`,
       sources: [],
       knowledge_used: knowledgeTitles.length > 0 ? knowledgeTitles : undefined,
       suggested_zeva_state:
@@ -556,117 +429,104 @@ export async function POST(req: NextRequest) {
           ? 'CONFUSED'
           : 'HAPPY',
     };
-
-    if (result.action_type === 'open_app' && !result.target_app) {
-      result.action_type = 'unsupported';
-      result.response_hi =
-        'सुरक्षा कारणों से मैं केवल Paint, Chrome, Notepad और Calculator ही खोल सकता हूँ।';
-      result.response_en =
-        'For safety, I can only open Paint, Chrome, Notepad, and Calculator.';
-    }
-
-    if (result.action_type === 'paint_draw') {
-      result.target_app = 'paint';
-      if (!result.draw_shape) result.draw_shape = 'house_scene';
-    }
-
-    // Server-side Advance Mode gate before returning computer-control actions
-    result = enforceAdvancePermission(result, advanceUnlocked);
-
-    if (result.action_type === 'web_search') {
-      const query = result.search_query || userText;
-      result.search_query = query;
-      try {
-        const { result: searchInteraction } = await withTransientRetry(
-          () =>
-            ai.interactions.create({
-              model: activeModel,
-              input: `Search the web for: "${query}". Give a crisp factual 1-2 sentence summary in simple natural Hindi (Devanagari script). Do not invent URLs.`,
-              tools: [{ type: 'google_search' }],
-              generation_config: { thinking_level: 'minimal' },
-              store: false,
-            }),
-          { maxRetries: 1, baseDelayMs: 250 }
-        );
-
-        const groundedText = searchInteraction.output_text?.trim();
-        const extractedSources: SearchSource[] = [];
-        for (const step of searchInteraction.steps ?? []) {
-          if (step.type === 'model_output') {
-            for (const block of step.content ?? []) {
-              if (block.type === 'text') {
-                for (const ann of block.annotations ?? []) {
-                  if (ann.type === 'url_citation' && ann.url) {
-                    extractedSources.push({ url: ann.url, title: ann.title || ann.url });
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        if (groundedText) {
-          result.response_hi = groundedText;
-          result.response_en = `Live web search summary ready for "${query}" with ${extractedSources.length} source link(s).`;
-        }
-        result.sources = extractSafeUrls(extractedSources);
-
-        // Save search history cleanly
-        store.searchHistory.unshift({
-          id: `srch_${crypto.randomBytes(4).toString('hex')}`,
-          at: new Date().toISOString(),
-          query: query.slice(0, 200),
-          summary: (groundedText || '').slice(0, 500),
-          sources: result.sources.map((s) => ({ title: s.title, url: s.url })),
-        });
-        if (store.searchHistory.length > 100) store.searchHistory.length = 100;
-        persistStore();
-
-        if (!groundedText && result.sources.length === 0) {
-          result.search_unavailable_reason =
-            'Live web search returned no grounded summary. You can approve opening Google Search directly in your browser.';
-        }
-      } catch (searchErr) {
-        const reason =
-          searchErr instanceof Error ? searchErr.message.slice(0, 140) : 'Search tool unavailable';
-        result.search_unavailable_reason = `Web search summarization unavailable (${reason}). Approve below to open Google Search directly.`;
-      }
-    }
-
-    const latencyMs = Date.now() - reqStart;
-    appendUsageLog({
-      task: taskCategory,
-      providerId: 'gemini',
-      model: activeModel,
-      keyId: 'env:gemini',
-      latencyMs,
-      ok: true,
-      usedFallback: false,
-      estimatedTokens: Math.max(1, Math.round((userText.length + (result.response_hi?.length || 0)) / 4)),
-    });
-    persistWebTurn(conversationId, userText, result.response_hi || result.response_en, {
-      providerUsed: 'gemini',
-      modelUsed: activeModel,
-      latencyMs,
-    });
-
-    return NextResponse.json(
-      { ...result, latencyMs, modelUsed: activeModel, fastPath: false },
-      { headers: { 'X-Zeva-Route': result.permission_denied ? 'advance-denied' : activeModel } }
-    );
-  } catch (err) {
-    const info = errorStatusFromException(err);
-    appendUsageLog({
-      task: taskCategory,
-      providerId: 'gemini',
-      model: activeModel,
-      keyId: 'env:gemini',
-      latencyMs: Date.now() - reqStart,
-      ok: false,
-      usedFallback: false,
-      estimatedTokens: 0,
-      error: info.message,
-    });
-    return NextResponse.json({ error: info.message }, { status: info.status });
+  } else {
+    result = {
+      action_type: taskCategory === 'internet_research' ? 'web_search' : 'answer_question',
+      target_app: '',
+      draw_shape: '',
+      search_query: taskCategory === 'internet_research' ? userText : '',
+      response_hi: brainRes.text.slice(0, 600),
+      response_en: brainRes.text.slice(0, 400),
+      plan_summary: `Replied via ${brainRes.providerId} (${brainRes.model}).`,
+      sources: [],
+      knowledge_used: knowledgeTitles.length > 0 ? knowledgeTitles : undefined,
+      suggested_zeva_state: taskCategory === 'internet_research' ? 'SEARCHING' : 'HAPPY',
+    };
   }
+
+  if (result.action_type === 'open_app' && !result.target_app) {
+    result.action_type = 'unsupported';
+    result.response_hi =
+      'सुरक्षा कारणों से मैं केवल Paint, Chrome, Notepad और Calculator ही खोल सकता हूँ।';
+    result.response_en =
+      'For safety, I can only open Paint, Chrome, Notepad, and Calculator.';
+  }
+
+  if (result.action_type === 'paint_draw') {
+    result.target_app = 'paint';
+    if (!result.draw_shape) result.draw_shape = 'house_scene';
+  }
+
+  // Server-side Advance Mode gate before returning computer-control actions
+  result = enforceAdvancePermission(result, advanceUnlocked);
+
+  let effectiveProvider = brainRes.providerId;
+  let effectiveModel = brainRes.model;
+
+  if (result.action_type === 'web_search') {
+    const query = result.search_query || userText;
+    result.search_query = query;
+    const research = await runInternetResearch(
+      query,
+      language === 'en-US'
+        ? 'natural English'
+        : language === 'gu-IN'
+        ? 'natural Gujarati'
+        : 'simple natural Hindi (Devanagari script)'
+    );
+
+    if (research.ok) {
+      effectiveProvider = research.providerId;
+      effectiveModel = research.model;
+      if (research.summary) {
+        result.response_hi = research.summary;
+        result.response_en = research.grounded
+          ? `Live web search summary ready for "${query}" with ${research.sources.length} source link(s).`
+          : research.summary;
+      }
+      result.sources = extractSafeUrls(research.sources);
+      if (research.note) {
+        result.search_unavailable_reason = research.note;
+      }
+      store.searchHistory.unshift({
+        id: `srch_${crypto.randomBytes(4).toString('hex')}`,
+        at: new Date().toISOString(),
+        query: query.slice(0, 200),
+        summary: (research.summary || '').slice(0, 500),
+        sources: result.sources.map((s) => ({ title: s.title, url: s.url })),
+      });
+      if (store.searchHistory.length > 100) store.searchHistory.length = 100;
+      persistStore();
+    } else {
+      result.search_unavailable_reason =
+        research.error || 'Web search summarization unavailable. Approve below to open Google Search directly.';
+    }
+  }
+
+  const latencyMs = Date.now() - reqStart;
+  persistWebTurn(conversationId, userText, result.response_hi || result.response_en, {
+    providerUsed: effectiveProvider,
+    modelUsed: effectiveModel,
+    latencyMs,
+  });
+
+  return NextResponse.json(
+    {
+      ...result,
+      taskCategory,
+      providerId: effectiveProvider,
+      modelUsed: `${effectiveProvider}:${effectiveModel}`,
+      usedFallback: brainRes.usedFallback,
+      latencyMs,
+      fastPath: false,
+    },
+    {
+      headers: {
+        'X-Zeva-Route': result.permission_denied
+          ? 'advance-denied'
+          : `${effectiveProvider}:${effectiveModel}`,
+        'X-Zeva-Task': taskCategory,
+      },
+    }
+  );
 }

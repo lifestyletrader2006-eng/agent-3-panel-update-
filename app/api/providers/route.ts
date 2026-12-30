@@ -1,8 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getConfiguredModels } from '@/lib/model-config';
 import { verifyAdminSession } from '@/lib/zeva-auth';
-import { getProviderStatusesSummary, testProviderCredential, getCandidateKeysForProvider } from '@/lib/zeva-vault';
+import {
+  getCandidateKeysForProvider,
+  getDefaultModelForProvider,
+  getProviderStatusesSummary,
+  PROVIDER_CATALOG,
+  testProviderCredential,
+  validateProviderModel,
+} from '@/lib/zeva-vault';
 import { getStore, persistStore, type ProviderId } from '@/lib/zeva-store';
+
+export const dynamic = 'force-dynamic';
+
+const VALID_PROVIDERS = new Set<string>(PROVIDER_CATALOG.map((p) => p.id));
 
 /**
  * Non-secret provider status summary for the UI.
@@ -27,6 +38,7 @@ export async function GET() {
   const store = getStore();
   const hasAnyTextProvider = providers.some((p) => p.configured && p.capabilities.text);
   const geminiReady = providers.some((p) => p.id === 'gemini' && p.configured);
+  const openaiReady = providers.some((p) => p.id === 'openai' && p.configured);
   const visionReady = providers.some((p) => p.configured && p.capabilities.vision);
 
   return NextResponse.json({
@@ -41,8 +53,8 @@ export async function GET() {
     },
     featureReadiness: [
       { id: 'chat', label: 'Chat & Commands', ready: hasAnyTextProvider },
-      { id: 'voice_live', label: 'Live Voice', ready: geminiReady },
-      { id: 'tts_speech', label: 'Hindi/Gujarati TTS', ready: geminiReady },
+      { id: 'voice_live', label: 'Live Voice (Gemini Live)', ready: geminiReady },
+      { id: 'tts_speech', label: 'Server TTS (Gemini/OpenAI)', ready: geminiReady || openaiReady },
       { id: 'vision', label: 'Screen Vision', ready: visionReady },
       { id: 'workflows', label: 'Browser & Coding Workflows', ready: hasAnyTextProvider },
       { id: 'documents', label: 'Document Studio', ready: hasAnyTextProvider },
@@ -60,8 +72,65 @@ export async function PUT(request: NextRequest) {
   if (!Array.isArray(body.routing)) {
     return NextResponse.json({ ok: false, error: 'routing array is required.' }, { status: 400 });
   }
+
   const store = getStore();
-  // Safe routing update delegated to /api/admin/routing; keep backwards compatibility safely
+  const updates = body.routing as Array<Record<string, unknown>>;
+  const errors: string[] = [];
+
+  const nextRouting = store.taskRouting.map((def) => {
+    const incoming = updates.find((u) => u && u.task === def.task);
+    if (!incoming) return def;
+
+    const primaryRaw = String(incoming.primaryProvider || def.primaryProvider);
+    const primary: ProviderId = VALID_PROVIDERS.has(primaryRaw) ? (primaryRaw as ProviderId) : def.primaryProvider;
+
+    const rawModel =
+      typeof incoming.primaryModel === 'string' && incoming.primaryModel.trim()
+        ? incoming.primaryModel.trim()
+        : typeof incoming.selectedModel === 'string' && incoming.selectedModel.trim()
+        ? incoming.selectedModel.trim()
+        : primary === def.primaryProvider
+        ? def.primaryModel
+        : getDefaultModelForProvider(primary);
+
+    const check = validateProviderModel(primary, rawModel);
+    if (!check.ok) {
+      errors.push(`${def.label}: ${check.error}`);
+    }
+
+    const backupRaw = String(incoming.backupProvider ?? incoming.fallbackProvider ?? def.backupProvider);
+    const backup: ProviderId | 'none' =
+      backupRaw === 'none' || VALID_PROVIDERS.has(backupRaw)
+        ? (backupRaw as ProviderId | 'none')
+        : def.backupProvider;
+
+    let backupModel = '';
+    if (backup !== 'none') {
+      const rawBackup =
+        typeof incoming.backupModel === 'string' && incoming.backupModel.trim()
+          ? incoming.backupModel.trim()
+          : backup === def.backupProvider
+          ? def.backupModel
+          : getDefaultModelForProvider(backup);
+      const bCheck = validateProviderModel(backup, rawBackup);
+      if (!bCheck.ok) errors.push(`${def.label} (Backup): ${bCheck.error}`);
+      backupModel = bCheck.model;
+    }
+
+    return {
+      ...def,
+      primaryProvider: primary,
+      primaryModel: check.model,
+      backupProvider: backup,
+      backupModel,
+    };
+  });
+
+  if (errors.length > 0) {
+    return NextResponse.json({ ok: false, error: errors.join('; '), errors }, { status: 400 });
+  }
+
+  store.taskRouting = nextRouting;
   persistStore();
   return NextResponse.json({ ok: true, routing: store.taskRouting });
 }

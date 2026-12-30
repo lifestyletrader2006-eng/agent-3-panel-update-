@@ -286,6 +286,266 @@ export function getProviderEntry(providerId: ProviderId): ProviderCatalogEntry |
 }
 
 /**
+ * Returns a safe, verified default model ID for a given provider (and optional capability).
+ * For OpenRouter, defaults strictly to a `:free` model to prevent unexpected paid usage.
+ */
+export function getDefaultModelForProvider(
+  providerId: ProviderId,
+  opts?: { preferVision?: boolean; preferReasoning?: boolean; preferTts?: boolean; preferLive?: boolean }
+): string {
+  if (providerId === 'gemini') {
+    if (opts?.preferLive) return 'gemini-4-live';
+    if (opts?.preferTts) return 'gemini-3.8-flash-lite-tts';
+    if (opts?.preferReasoning || opts?.preferVision) return 'gemini-helium';
+    return 'gemini-3.5-flash-lite';
+  }
+  if (providerId === 'openai') {
+    if (opts?.preferTts) return 'gpt-4o-mini-tts';
+    if (opts?.preferReasoning) return 'o4-mini';
+    return 'gpt-4.1-mini';
+  }
+  if (providerId === 'anthropic') {
+    return 'claude-sonnet-4-20250514';
+  }
+  if (providerId === 'groq') {
+    return 'llama-3.3-70b-versatile';
+  }
+  if (providerId === 'openrouter') {
+    // Always default to verified free OpenRouter models — never auto-select a paid model
+    if (opts?.preferVision) return 'meta-llama/llama-3.2-11b-vision-instruct:free';
+    if (opts?.preferReasoning) return 'deepseek/deepseek-r1-0528:free';
+    return 'meta-llama/llama-3.3-70b-instruct:free';
+  }
+  if (providerId === 'together') {
+    return 'meta-llama/Llama-3.3-70B-Instruct-Turbo';
+  }
+  if (providerId === 'fireworks') {
+    return 'accounts/fireworks/models/llama-v3p3-70b-instruct';
+  }
+  if (providerId === 'cloudflare') {
+    return '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+  }
+  if (providerId === 'ollama') {
+    return opts?.preferVision ? 'llava' : 'llama3.2';
+  }
+  return getProviderEntry(providerId)?.defaultModels[0] || '';
+}
+
+export function isOpenRouterFreeModel(modelId: string): boolean {
+  const m = modelId.trim().toLowerCase();
+  return m === 'openrouter/free' || m.endsWith(':free');
+}
+
+export interface ProviderModelValidationResult {
+  ok: boolean;
+  providerId: ProviderId;
+  model: string;
+  warning?: string;
+  error?: string;
+}
+
+/**
+ * Validates that a model identifier is compatible with the selected provider.
+ * Blocks cross-provider mismatches such as sending `gemini-helium` or
+ * `gemini-3.5-flash-lite` to Groq, OpenRouter, OpenAI, or Anthropic.
+ */
+export function validateProviderModel(
+  providerId: ProviderId,
+  rawModel: string,
+  opts?: { allowEmptyDefault?: boolean; discoveredModels?: string[] }
+): ProviderModelValidationResult {
+  const entry = getProviderEntry(providerId);
+  if (!entry) {
+    return { ok: false, providerId, model: '', error: `Unsupported provider "${providerId}".` };
+  }
+
+  const trimmed = (rawModel || '').trim();
+  if (!trimmed) {
+    if (opts?.allowEmptyDefault === false) {
+      return {
+        ok: false,
+        providerId,
+        model: '',
+        error: `Model ID is required for ${entry.name}.`,
+      };
+    }
+    return {
+      ok: true,
+      providerId,
+      model: getDefaultModelForProvider(providerId),
+      warning: `Empty model replaced with ${entry.name} default.`,
+    };
+  }
+
+  const lower = trimmed.toLowerCase();
+  const isBareGeminiAlias =
+    lower.startsWith('gemini-') || lower.startsWith('models/gemini-') || lower === 'gemini-helium';
+  const isAnthropicId = lower.startsWith('claude-');
+  const isOpenAiId =
+    lower.startsWith('gpt-') ||
+    lower.startsWith('o1-') ||
+    lower.startsWith('o3') ||
+    lower.startsWith('o4');
+  const isCloudflareId = lower.startsWith('@cf/');
+
+  if (providerId === 'gemini') {
+    if (trimmed.includes('/') && !lower.startsWith('models/')) {
+      return {
+        ok: false,
+        providerId,
+        model: trimmed,
+        error: `Model "${trimmed}" looks like a third-party slug, not a Google Gemini model ID.`,
+      };
+    }
+    if (isAnthropicId || isOpenAiId || isCloudflareId || lower.startsWith('llama-') || lower.startsWith('mixtral-') || lower.startsWith('qwen/')) {
+      return {
+        ok: false,
+        providerId,
+        model: trimmed,
+        error: `Model "${trimmed}" is not compatible with Google Gemini.`,
+      };
+    }
+    if (!lower.startsWith('gemini') && !lower.startsWith('models/gemini')) {
+      return {
+        ok: true,
+        providerId,
+        model: trimmed,
+        warning: `Verify that "${trimmed}" is a valid Gemini API model ID.`,
+      };
+    }
+    return { ok: true, providerId, model: trimmed };
+  }
+
+  if (providerId === 'openrouter') {
+    // OpenRouter requires `vendor/model` slugs (except `openrouter/auto` / `openrouter/free`)
+    if (!trimmed.includes('/')) {
+      return {
+        ok: false,
+        providerId,
+        model: trimmed,
+        error: `OpenRouter requires a namespaced model ID like "meta-llama/llama-3.3-70b-instruct:free" (got "${trimmed}"). Do not pass bare Gemini/Groq model IDs to OpenRouter.`,
+      };
+    }
+    if (lower.startsWith('google/gemini-helium') || lower.startsWith('google/gemini-3.5-flash-lite') || lower.startsWith('google/gemini-4-live')) {
+      return {
+        ok: false,
+        providerId,
+        model: trimmed,
+        error: `Model "${trimmed}" is an AI Studio Gemini alias and is not valid on OpenRouter.`,
+      };
+    }
+    if (
+      Array.isArray(opts?.discoveredModels) &&
+      opts.discoveredModels.length > 0 &&
+      !opts.discoveredModels.includes(trimmed)
+    ) {
+      return {
+        ok: true,
+        providerId,
+        model: trimmed,
+        warning: `"${trimmed}" was not in the latest discovered OpenRouter model list. Double-check spelling and free/paid tier.`,
+      };
+    }
+    return {
+      ok: true,
+      providerId,
+      model: trimmed,
+      warning: isOpenRouterFreeModel(trimmed)
+        ? undefined
+        : `"${trimmed}" does not end with ":free" and may incur OpenRouter charges.`,
+    };
+  }
+
+  // Non-Gemini, non-OpenRouter providers must NEVER receive bare Gemini IDs
+  if (isBareGeminiAlias) {
+    return {
+      ok: false,
+      providerId,
+      model: trimmed,
+      error: `Cannot send Gemini model "${trimmed}" to ${entry.name}. Select a valid ${entry.name} model (e.g. "${getDefaultModelForProvider(providerId)}").`,
+    };
+  }
+
+  if (providerId === 'groq') {
+    if (isAnthropicId || isOpenAiId || isCloudflareId) {
+      return {
+        ok: false,
+        providerId,
+        model: trimmed,
+        error: `Model "${trimmed}" is not supported by Groq. Use a Groq model such as "llama-3.3-70b-versatile" or "llama-3.1-8b-instant".`,
+      };
+    }
+    if (lower.includes(':free')) {
+      return {
+        ok: false,
+        providerId,
+        model: trimmed,
+        error: `Model "${trimmed}" looks like an OpenRouter ":free" slug and is not valid on Groq.`,
+      };
+    }
+    return { ok: true, providerId, model: trimmed };
+  }
+
+  if (providerId === 'openai') {
+    if (isAnthropicId || isCloudflareId || lower.includes(':free') || lower.startsWith('llama-')) {
+      return {
+        ok: false,
+        providerId,
+        model: trimmed,
+        error: `Model "${trimmed}" is not valid on OpenAI. Use a model like "gpt-4.1-mini", "gpt-4.1", or "o4-mini".`,
+      };
+    }
+    return { ok: true, providerId, model: trimmed };
+  }
+
+  if (providerId === 'anthropic') {
+    if (isOpenAiId || isCloudflareId || lower.includes(':free') || lower.startsWith('llama-')) {
+      return {
+        ok: false,
+        providerId,
+        model: trimmed,
+        error: `Model "${trimmed}" is not valid on Anthropic. Use a Claude model like "claude-sonnet-4-20250514".`,
+      };
+    }
+    if (!isAnthropicId) {
+      return {
+        ok: false,
+        providerId,
+        model: trimmed,
+        error: `Anthropic expects a "claude-*" model ID (got "${trimmed}").`,
+      };
+    }
+    return { ok: true, providerId, model: trimmed };
+  }
+
+  if (providerId === 'cloudflare') {
+    if (!isCloudflareId) {
+      return {
+        ok: false,
+        providerId,
+        model: trimmed,
+        error: `Cloudflare Workers AI expects a "@cf/..." model ID (got "${trimmed}").`,
+      };
+    }
+    return { ok: true, providerId, model: trimmed };
+  }
+
+  if (providerId === 'together' || providerId === 'fireworks') {
+    if (isAnthropicId || isOpenAiId || isCloudflareId || lower.includes(':free')) {
+      return {
+        ok: false,
+        providerId,
+        model: trimmed,
+        error: `Model "${trimmed}" is not compatible with ${entry.name}.`,
+      };
+    }
+    return { ok: true, providerId, model: trimmed };
+  }
+
+  return { ok: true, providerId, model: trimmed };
+}
+
+/**
  * Best-effort provider hint from key prefix or base URL.
  * Honestly flags low confidence because an API key alone cannot always identify its provider.
  */
@@ -340,32 +600,54 @@ export function inferCapabilitiesForModel(providerId: ProviderId, modelId: strin
     realtimeVoice: false,
   };
   const m = modelId.toLowerCase();
-  const isVision =
-    base.vision ||
-    m.includes('vision') ||
-    m.includes('llava') ||
-    m.includes('gpt-4o') ||
-    m.includes('gpt-4.1') ||
-    m.includes('gemini') ||
-    m.includes('claude-3') ||
-    m.includes('claude-sonnet-4') ||
-    m.includes('vl');
-  const isCoding =
-    base.coding || m.includes('coder') || m.includes('codestral') || m.includes('claude') || m.includes('gpt-4') || m.includes('gemini');
-  const isReasoning =
-    base.reasoning || m.includes('r1') || m.includes('o3') || m.includes('o4') || m.includes('thinking') || m.includes('helium') || m.includes('neon');
   const isTts = m.includes('tts');
   const isRealtime = m.includes('live');
+  const isOpenRouterKnownTextOnly =
+    providerId === 'openrouter' &&
+    (m.includes('llama-3.3') ||
+      m.includes('llama-3.1') ||
+      m.includes('deepseek-r1') ||
+      m.includes('deepseek-chat') ||
+      m.includes('qwen3-32b') ||
+      m.includes('qwen-2.5-coder'));
+  const isVision =
+    !isTts &&
+    !isOpenRouterKnownTextOnly &&
+    (m.includes('vision') ||
+      m.includes('llava') ||
+      m.includes('gpt-4o') ||
+      m.includes('gpt-4.1') ||
+      m.includes('gemini') ||
+      m.includes('claude-3') ||
+      m.includes('claude-sonnet-4') ||
+      m.includes('vl') ||
+      (base.vision && providerId !== 'openrouter'));
+  const isCoding =
+    !isTts &&
+    (base.coding ||
+      m.includes('coder') ||
+      m.includes('codestral') ||
+      m.includes('claude') ||
+      m.includes('gpt-4') ||
+      m.includes('gemini'));
+  const isReasoning =
+    base.reasoning ||
+    m.includes('r1') ||
+    m.includes('o3') ||
+    m.includes('o4') ||
+    m.includes('thinking') ||
+    m.includes('helium') ||
+    m.includes('neon');
   return {
     text: !isTts && !isRealtime ? true : base.text,
     reasoning: isReasoning,
-    vision: isVision && !isTts,
+    vision: isVision,
     toolCalling: base.toolCalling && !isTts,
     streaming: base.streaming,
-    coding: isCoding && !isTts,
+    coding: isCoding,
     audioInput: providerId === 'gemini' || m.includes('audio') || isRealtime,
-    tts: isTts,
-    realtimeVoice: isRealtime,
+    tts: isTts || (providerId === 'openai' && m.includes('tts')),
+    realtimeVoice: providerId === 'gemini' && isRealtime,
   };
 }
 
@@ -980,6 +1262,27 @@ export function getCandidateKeysForProvider(providerId: ProviderId): DecryptedCa
     });
   }
 
+  return out;
+}
+
+export function getPrimaryProviderKey(providerId: ProviderId): DecryptedCandidateKey | null {
+  const candidates = getCandidateKeysForProvider(providerId);
+  return candidates.length > 0 ? candidates[0] : null;
+}
+
+export function getDiscoveredModelsForProvider(providerId: ProviderId): string[] {
+  const store = getStore();
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const k of store.vaultKeys) {
+    if (k.providerId !== providerId || !k.enabled || k.status === 'revoked') continue;
+    for (const m of k.discoveredModels || []) {
+      if (m && !seen.has(m)) {
+        seen.add(m);
+        out.push(m);
+      }
+    }
+  }
   return out;
 }
 

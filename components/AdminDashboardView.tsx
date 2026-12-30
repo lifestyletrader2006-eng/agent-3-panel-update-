@@ -467,11 +467,20 @@ export function AdminDashboardView({ onAuthChanged }: AdminDashboardViewProps) {
       headers: API_HEADERS,
       body: JSON.stringify({ routing }),
     });
-    if (!res.ok) {
-      setError('Failed to save routing rules.');
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      warnings?: string[];
+    };
+    if (!res.ok || !data.ok) {
+      setError(data.error || 'Failed to save routing rules.');
       return;
     }
-    setNotice('Task-wise AI routing rules saved.');
+    const warnSuffix =
+      Array.isArray(data.warnings) && data.warnings.length > 0
+        ? ` (Warnings: ${data.warnings.slice(0, 2).join(' | ')})`
+        : '';
+    setNotice(`Task-wise AI routing rules saved.${warnSuffix}`);
     await loadAdminData();
   };
 
@@ -1105,8 +1114,15 @@ export function AdminDashboardView({ onAuthChanged }: AdminDashboardViewProps) {
                       <select
                         value={rule.primaryProvider}
                         onChange={(e) => {
+                          const newProv = e.target.value as ProviderId;
+                          const provMeta = providers.find((p) => p.id === newProv);
+                          const defaultModel = provMeta?.defaultModels?.[0] || '';
                           const next = [...routing];
-                          next[idx] = { ...rule, primaryProvider: e.target.value as ProviderId };
+                          next[idx] = {
+                            ...rule,
+                            primaryProvider: newProv,
+                            primaryModel: defaultModel,
+                          };
                           setRouting(next);
                         }}
                         className="w-28 px-2 py-1.5 rounded bg-[#040916] border border-white/15 text-white"
@@ -1130,8 +1146,15 @@ export function AdminDashboardView({ onAuthChanged }: AdminDashboardViewProps) {
                       <select
                         value={rule.backupProvider}
                         onChange={(e) => {
+                          const newProv = e.target.value as ProviderId | 'none';
+                          const provMeta = newProv === 'none' ? undefined : providers.find((p) => p.id === newProv);
+                          const defaultModel = newProv === 'none' ? '' : provMeta?.defaultModels?.[0] || '';
                           const next = [...routing];
-                          next[idx] = { ...rule, backupProvider: e.target.value as ProviderId | 'none' };
+                          next[idx] = {
+                            ...rule,
+                            backupProvider: newProv,
+                            backupModel: defaultModel,
+                          };
                           setRouting(next);
                         }}
                         className="w-28 px-2 py-1.5 rounded bg-[#040916] border border-white/15 text-white"

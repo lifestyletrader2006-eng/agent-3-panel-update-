@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 import JSZip from 'jszip';
-import { ai } from '@/lib/gemini';
 import { chunkText, type KnowledgeDocument, type KnowledgeSourceType } from '@/lib/knowledge';
 import { getConfiguredModels, withTransientRetry } from '@/lib/model-config';
 import { validateExternalUrl } from '@/lib/security';
@@ -169,18 +168,25 @@ export async function POST(req: NextRequest) {
     let extractedText = '';
 
     if (sourceType === 'pdf') {
-      if (!process.env.GEMINI_API_KEY) {
+      const { createGeminiClient } = await import('@/lib/gemini');
+      const { getPrimaryProviderKey } = await import('@/lib/zeva-vault');
+      const geminiKey = getPrimaryProviderKey('gemini');
+      if (!geminiKey) {
         return NextResponse.json(
-          { error: 'PDF text extraction requires GEMINI_API_KEY configured on the server.' },
+          {
+            error:
+              'PDF extraction requires a Gemini key (Admin Vault or GEMINI_API_KEY). TXT, Markdown, CSV, DOCX, and URL ingestion work with zero API key.',
+          },
           { status: 503 }
         );
       }
       const buffer = Buffer.from(await file.arrayBuffer());
       const base64 = buffer.toString('base64');
       const { textModel } = getConfiguredModels();
+      const pdfClient = createGeminiClient(geminiKey.apiKey);
 
       const { result } = await withTransientRetry(() =>
-        ai.interactions.create({
+        pdfClient.interactions.create({
           model: textModel,
           input: [
             { type: 'document', mime_type: 'application/pdf', data: base64 },

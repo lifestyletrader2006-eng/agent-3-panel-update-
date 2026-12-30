@@ -99,6 +99,10 @@ export async function GET() {
   }
 
   const { textModel, liveModel, ttsModel } = getConfiguredModels();
+  const { getProviderStatusesSummary, getPrimaryProviderKey } = await import('@/lib/zeva-vault');
+  const providerStatuses = getProviderStatusesSummary();
+  const anyTextProviderConfigured = providerStatuses.some((p) => p.configured && p.defaultCapabilities.text);
+  const geminiServerConfigured = Boolean(getPrimaryProviderKey('gemini'));
 
   return NextResponse.json({
     compiledInstallerUrl,
@@ -113,7 +117,9 @@ export async function GET() {
     zipError,
     files,
     totalBytes: files.reduce((sum, f) => sum + f.bytes, 0),
-    geminiServerConfigured: Boolean(process.env.GEMINI_API_KEY),
+    geminiServerConfigured,
+    anyTextProviderConfigured,
+    configuredProviders: providerStatuses.filter((p) => p.configured).map((p) => p.id),
     textModel,
     liveModel,
     ttsModel,

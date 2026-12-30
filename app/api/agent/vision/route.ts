@@ -1,22 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { ai } from '@/lib/gemini';
-import { getConfiguredModels, withTransientRetry } from '@/lib/model-config';
+import { runBrainTask } from '@/lib/zeva-orchestrator';
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
 /**
  * Permission-based screenshot understanding route.
- * Accepts an explicitly approved screenshot (base64, max 3 MB) to explain
- * visible forms, verify MS Paint drawings, or summarize visible desktop content.
+ * Dispatches to the configured `screen_understanding` vision-capable provider
+ * (Gemini, OpenAI, Anthropic, or a vision-capable OpenRouter model) — never
+ * sends screenshots to text-only models and never requires GEMINI_API_KEY when
+ * another vision provider is configured.
  */
 export async function POST(req: NextRequest) {
-  if (!process.env.GEMINI_API_KEY) {
-    return NextResponse.json(
-      { error: 'GEMINI_API_KEY is not configured on the server. Check Settings > Secrets.' },
-      { status: 503 }
-    );
-  }
-
   let body: {
     imageBase64?: unknown;
     mimeType?: unknown;
@@ -55,68 +49,42 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const { textModel } = getConfiguredModels();
-  try {
-    const { result: interaction, attempts } = await withTransientRetry(
-      () =>
-        ai.interactions.create({
-          model: textModel,
-          input: [
-            {
-              type: 'image',
-              mime_type: mimeType,
-              data: rawBase64,
-            },
-            {
-              type: 'text',
-              text: `${question}\n\nRespond clearly in ${language}. If any password, OTP, or sensitive field appears, NEVER transcribe or repeat its value — only warn the user to enter it privately.`,
-            },
-          ],
-          system_instruction:
-            'You inspect user-approved screenshots strictly to help understand visible UI, forms, or verify completed Paint drawings. Never invent elements not visible in the image and never read out passwords or OTP values.',
-          store: false,
-        }),
-      { maxRetries: 2, baseDelayMs: 450 }
-    );
+  const brainRes = await runBrainTask({
+    task: 'screen_understanding',
+    systemInstruction:
+      'You inspect user-approved screenshots strictly to help understand visible UI, forms, or verify completed Paint drawings. Never invent elements not visible in the image and never read out passwords or OTP values.',
+    userPrompt: `${question}\n\nRespond clearly in ${language}. If any password, OTP, or sensitive field appears, NEVER transcribe or repeat its value — only warn the user to enter it privately.`,
+    imageBase64: rawBase64,
+    imageMimeType: mimeType,
+  });
 
-    const analysis = interaction.output_text?.trim() || '';
-    if (!analysis) {
-      return NextResponse.json(
-        { error: 'Vision model returned an empty analysis.' },
-        { status: 502 }
-      );
-    }
-
-    return NextResponse.json({
-      ok: true,
-      analysis,
-      model: textModel,
-      attempts,
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const status =
-      msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')
-        ? 429
-        : msg.includes('404')
-        ? 404
-        : msg.includes('503') || msg.toUpperCase().includes('UNAVAILABLE')
-        ? 503
-        : msg.includes('401') || msg.includes('PERMISSION_DENIED')
-        ? 401
-        : 502;
+  if (!brainRes.ok || !brainRes.text) {
+    const errText = brainRes.error || 'No configured vision-capable AI provider is available.';
+    const status = errText.includes('429')
+      ? 429
+      : errText.includes('401')
+      ? 401
+      : 503;
     return NextResponse.json(
       {
-        error:
-          status === 429
-            ? 'Gemini Vision quota reached (429). Wait a moment or check your billing tier.'
-            : status === 404
-            ? `Configured model "${textModel}" was not found (404).`
-            : status === 503
-            ? 'Gemini Vision is temporarily unavailable (503). Please try again shortly.'
-            : `Screenshot analysis failed: ${msg.slice(0, 200)}`,
+        error: `${errText} (Configure a vision-capable model under Admin Dashboard -> Task Routing -> Screen Understanding, e.g. Gemini, OpenAI, Anthropic, or OpenRouter "meta-llama/llama-3.2-11b-vision-instruct:free".)`,
+        attempts: brainRes.attempts,
+        providerId: brainRes.providerId,
+        model: brainRes.model,
       },
       { status }
     );
   }
+
+  return NextResponse.json(
+    {
+      ok: true,
+      analysis: brainRes.text,
+      providerId: brainRes.providerId,
+      model: `${brainRes.providerId}:${brainRes.model}`,
+      usedFallback: brainRes.usedFallback,
+      attempts: brainRes.attempts,
+    },
+    { headers: { 'X-Zeva-Route': `${brainRes.providerId}:${brainRes.model}` } }
+  );
 }

@@ -1,17 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { ai } from '@/lib/gemini';
-import { getConfiguredModels, withTransientRetry } from '@/lib/model-config';
+import { runBrainTask } from '@/lib/zeva-orchestrator';
 
 type DocFormat = 'article_md' | 'document_txt' | 'table_csv' | 'chart_svg';
 
 export async function POST(req: NextRequest) {
-  if (!process.env.GEMINI_API_KEY) {
-    return NextResponse.json(
-      { error: 'GEMINI_API_KEY is not configured on the server.' },
-      { status: 503 }
-    );
-  }
-
   let body: { prompt?: unknown; format?: unknown; language?: unknown };
   try {
     body = (await req.json()) as { prompt?: unknown; format?: unknown; language?: unknown };
@@ -32,8 +24,6 @@ export async function POST(req: NextRequest) {
       { status: 400 }
     );
   }
-
-  const { textModel } = getConfiguredModels();
 
   const instructionMap: Record<DocFormat, { ext: string; mime: string; rule: string }> = {
     article_md: {
@@ -60,47 +50,51 @@ export async function POST(req: NextRequest) {
 
   const spec = instructionMap[format];
 
-  try {
-    const { result } = await withTransientRetry(() =>
-      ai.interactions.create({
-        model: textModel,
-        input: `${spec.rule}\n\nRequest:\n${prompt}`,
-        store: false,
-      })
+  const brainRes = await runBrainTask({
+    task: 'document_creation',
+    systemInstruction: spec.rule,
+    userPrompt: prompt,
+  });
+
+  if (!brainRes.ok || !brainRes.text) {
+    return NextResponse.json(
+      { error: brainRes.error || 'No configured AI provider could generate this document.' },
+      { status: 503 }
     );
+  }
 
-    let content = (result.output_text || '').trim();
-    // Strip accidental markdown code fences for csv/svg
-    if (format === 'table_csv' || format === 'chart_svg') {
-      content = content.replace(/^```[a-z]*\n?/i, '').replace(/```$/i, '').trim();
+  let content = brainRes.text.trim();
+  if (format === 'table_csv' || format === 'chart_svg') {
+    content = content.replace(/^```[a-z]*\n?/i, '').replace(/```$/i, '').trim();
+  }
+
+  if (format === 'chart_svg') {
+    if (!content.startsWith('<svg') || /<script|on\w+\s*=/i.test(content)) {
+      return NextResponse.json(
+        { error: 'Generated chart failed safety validation. Try again with a simpler prompt.' },
+        { status: 422 }
+      );
     }
+  }
 
-    // Basic SVG safety guard: reject scripts or inline event handlers
-    if (format === 'chart_svg') {
-      if (!content.startsWith('<svg') || /<script|on\w+\s*=/i.test(content)) {
-        return NextResponse.json(
-          { error: 'Generated chart failed safety validation. Try again with a simpler prompt.' },
-          { status: 422 }
-        );
-      }
-    }
-
-    const slug = prompt
+  const slug =
+    prompt
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '')
-      .slice(0, 32) || 'my_ai_agent_doc';
-    const filename = `${slug}.${spec.ext}`;
+      .slice(0, 32) || 'zeva_document';
+  const filename = `${slug}.${spec.ext}`;
 
-    return NextResponse.json({
+  return NextResponse.json(
+    {
       ok: true,
       format,
       filename,
       mimeType: spec.mime,
       content,
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message.slice(0, 200) : 'Document generation error';
-    return NextResponse.json({ error: msg }, { status: 502 });
-  }
+      providerId: brainRes.providerId,
+      modelUsed: `${brainRes.providerId}:${brainRes.model}`,
+    },
+    { headers: { 'X-Zeva-Route': `${brainRes.providerId}:${brainRes.model}` } }
+  );
 }
